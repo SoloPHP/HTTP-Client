@@ -111,6 +111,18 @@ final class ResponseSizeTest extends TestCase
         fclose($sink);
     }
 
+    public function testUnsupportedStringSinkIsRejectedBeforeTheTransfer(): void
+    {
+        $client = $this->client([self::ok()])->withMaxResponseSize(5);
+        try {
+            $client->get('/', ['sink' => 'unknown-wrapper://destination']);
+            self::fail('An uncounted sink reached the handler');
+        } catch (RequestExceptionInterface $e) {
+            self::assertStringNotContainsString('destination', $e->getMessage());
+            self::assertCount(0, $this->sent);
+        }
+    }
+
     public function testCompletedSinkDoesNotKeepTheUploadAlive(): void
     {
         // The cURL handler returns the sink as the response body. MockHandler returns a separate stream.

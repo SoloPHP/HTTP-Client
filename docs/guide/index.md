@@ -145,6 +145,7 @@ and they never follow a redirect to another origin:
 $api = HttpClient::create('https://api.example.com/v1/')->withToken($token);
 
 $api->get('users');                                  // with the token
+$api->get('public', ['auth' => null]);               // omit it for this request
 $api->get('https://cdn.example.net/avatars/42.png'); // without it
 ```
 

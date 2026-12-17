@@ -8,6 +8,7 @@ use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\LazyOpenStream;
 use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
@@ -22,7 +23,7 @@ use Solo\HttpClient\Exception\ResponseTooLargeException;
  */
 final readonly class FinalResponseSink
 {
-    public function __construct(private bool $retries, private ?ResponseSizeLimit $sizeLimit)
+    public function __construct(private bool $mayRetry, private ?ResponseSizeLimit $sizeLimit)
     {
     }
 
@@ -35,12 +36,15 @@ final readonly class FinalResponseSink
             $handler
         ) {
             $sink = $options['sink'] ?? null;
-            $canRepeat = $this->retries || !empty($options['allow_redirects']);
+            $canRepeat = $this->mayRetry || !empty($options['allow_redirects']);
             if ($sink === null || !$canRepeat || !empty($options['stream'])) {
                 return $handler($request, $options);
             }
 
-            if (is_string($sink)) {
+            // Opening php://output again would append to the same irreversible output stream.
+            if (is_string($sink) && strcasecmp($sink, 'php://output') === 0) {
+                $sink = new LazyOpenStream($sink, 'w+');
+            } elseif (is_string($sink)) {
                 $onHeaders = $options['on_headers'] ?? null;
                 if ($request->getMethod() !== 'HEAD' && ($onHeaders === null || is_callable($onHeaders))) {
                     $options['on_headers'] = self::fileHeaders($sink, $onHeaders);
@@ -50,7 +54,7 @@ final readonly class FinalResponseSink
             if (!is_resource($sink) && !$sink instanceof StreamInterface) {
                 return $handler($request, $options);
             }
-            $target = $sink instanceof StreamInterface ? $sink : BorrowedStream::wrap($sink);
+            $target = BorrowedStream::wrap($sink);
             unset($options['sink']);
 
             return Create::promiseFor($handler($request, $options))->then(

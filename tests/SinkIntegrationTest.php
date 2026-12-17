@@ -7,10 +7,13 @@ namespace Solo\HttpClient\Tests;
 use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Handler\StreamHandler;
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\TestWith;
 use Solo\HttpClient\Exception\RequestException;
 use Solo\HttpClient\Exception\ResponseTooLargeException;
 use Solo\HttpClient\HttpClient;
@@ -85,6 +88,29 @@ final class SinkIntegrationTest extends TestCase
 
         self::assertSame('', (string) $response->getBody());
         self::assertSame(0, $sink->getSize());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testEmpty200AfterRedirectTruncatesTheFile(bool $limited): void
+    {
+        $path = $this->tempFile('previous contents');
+        $client = $this->serve(['redirect', 'empty']);
+        if ($limited) {
+            $client = $client->withMaxResponseSize(64);
+        }
+
+        $response = $client->get('/', [
+            'sink' => $path,
+            'allow_redirects' => [
+                'on_redirect' => static function () use ($path): void {
+                    self::assertSame('redirecting', file_get_contents($path));
+                },
+            ],
+        ]);
+
+        self::assertSame(200, $response->status());
+        self::assertSame('', file_get_contents($path));
     }
 
     public function testHttpErrorsStillWriteTheFinalErrorBody(): void
@@ -168,6 +194,59 @@ final class SinkIntegrationTest extends TestCase
             self::assertInstanceOf(ResponseException::class, $e->getPrevious());
             self::assertSame(1, $writes);
         }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCustomRetryWithRedirectsDisabledWritesOnlyTheFinalBody(bool $customStack): void
+    {
+        $retry = Middleware::retry(
+            static fn(int $attempt): bool => $attempt === 0,
+            static fn(): int => 0
+        );
+        if ($customStack) {
+            $stack = HandlerStack::create();
+            $stack->push($retry);
+            $client = $this->serve(['retry', 'ok'], $stack);
+        } else {
+            $client = $this->serve(['retry', 'ok'])->withMiddleware($retry);
+        }
+        $sink = Utils::streamFor();
+        $response = $client->get('/', ['allow_redirects' => false, 'sink' => $sink]);
+
+        self::assertSame(200, $response->status());
+        self::assertSame('ok', (string) $sink);
+        self::assertSame($sink, $response->toPsrResponse()->getBody());
+    }
+
+    #[TestWith(['unknown-length'])]
+    #[TestWith(['gzip'])]
+    #[RequiresPhpExtension('zlib')]
+    public function testStreamHandlerCountsDecodedWritesToAStringWrapper(string $step): void
+    {
+        $client = $this->serve([$step], new StreamHandler())->withMaxResponseSize(5);
+        ob_start();
+        try {
+            $client->get('/', ['sink' => 'php://output', 'allow_redirects' => false]);
+            self::fail('Expected the unannounced body to exceed the limit');
+        } catch (ResponseTooLargeException $e) {
+            self::assertSame(5, $e->getLimit());
+        } finally {
+            $output = ob_get_clean();
+        }
+        self::assertLessThanOrEqual(5, strlen($output));
+    }
+
+    public function testOutputWrapperDoesNotPublishDiscardedAttempts(): void
+    {
+        $client = $this->serve(['retry', 'ok'], new StreamHandler())->retry(1, 0)->withMaxResponseSize(12);
+        ob_start();
+        try {
+            $client->get('/', ['sink' => 'php://output']);
+        } finally {
+            $output = ob_get_clean();
+        }
+        self::assertSame('ok', $output);
     }
 
     public function testIntermediateResponsesAreStillSizeLimited(): void

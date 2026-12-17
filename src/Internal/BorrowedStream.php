@@ -16,10 +16,13 @@ use Psr\Http\Message\StreamInterface;
 final class BorrowedStream
 {
     /**
-     * @param resource $resource
+     * @param StreamInterface|resource $resource A PSR-7 stream is returned as is.
      */
     public static function wrap($resource): StreamInterface
     {
+        if ($resource instanceof StreamInterface) {
+            return $resource;
+        }
         $stream = Utils::streamFor($resource);
 
         return FnStream::decorate($stream, ['close' => static function () use ($stream): void {

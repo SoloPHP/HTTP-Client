@@ -85,11 +85,9 @@ final readonly class File
      */
     public function openStream(): StreamInterface
     {
-        return match (true) {
-            is_string($this->source) => Utils::streamFor(Utils::tryFopen($this->source, 'rb')),
-            $this->source instanceof StreamInterface => $this->source,
-            default => BorrowedStream::wrap($this->source),
-        };
+        return is_string($this->source)
+            ? Utils::streamFor(Utils::tryFopen($this->source, 'rb'))
+            : BorrowedStream::wrap($this->source);
     }
 
     private static function assertMimeType(string $mimeType): void

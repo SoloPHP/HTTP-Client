@@ -15,6 +15,10 @@ use Psr\Http\Message\UriInterface;
  */
 final readonly class Credentials
 {
+    // Guzzle removes null options before invoking middleware. A non-secret string default
+    // survives only when the caller omitted auth, including requests through getClient().
+    public const string USE_CLIENT_AUTH = self::class;
+
     /**
      * @param list<string>|null $authorization
      * @param array{string, string, 'digest'|'ntlm'}|null $auth
@@ -75,9 +79,13 @@ final readonly class Credentials
             $handler,
             $origin
         ) {
+            if (($options['auth'] ?? null) !== self::USE_CLIENT_AUTH) {
+                return $handler($request, $options);
+            }
+            unset($options['auth']);
+
             if (
                 $request->hasHeader('Authorization')
-                || isset($options['auth'])
                 || ($origin !== null && UriComparator::isCrossOrigin($origin, $request->getUri()))
             ) {
                 return $handler($request, $options);

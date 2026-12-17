@@ -12,10 +12,12 @@ use GuzzleHttp\Exception\ServerException;
 use GuzzleHttp\Psr7\NoSeekStream;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Utils;
+use GuzzleHttp\TransferStats;
 use Psr\Http\Message\RequestInterface;
 use Solo\HttpClient\Exception\NetworkException;
 use Solo\HttpClient\Exception\RequestException;
 use Solo\HttpClient\HttpClient;
+use Solo\HttpClient\Internal\RetryAfter;
 
 /**
  * Issues #2 (POST retried by default), #3 (unbounded Retry-After), #13 (unbounded backoff);
@@ -98,6 +100,7 @@ final class RetryTest extends TestCase
     {
         self::assertSame(30000, $this->delayAfter('99999999'));
         self::assertSame(500, $this->delayAfter('99999999', maxDelayMs: 500));
+        self::assertSame(500, $this->delayAfter(str_repeat('9', 30), maxDelayMs: 500));
     }
 
     public function testInvalidRetryAfterFallsBackToBackoff(): void
@@ -138,6 +141,35 @@ final class RetryTest extends TestCase
         self::assertSame(0, $this->delayAfter(gmdate('D, d M Y H:i:s \G\M\T', time() - 3600)));
     }
 
+    public function testObsoleteHttpDatesInRetryAfter(): void
+    {
+        self::assertSame(0, $this->delayAfter('Sunday, 06-Nov-94 08:49:37 GMT'));
+        self::assertSame(0, $this->delayAfter('Sun Nov  6 08:49:37 1994'));
+        self::assertSame(0, $this->delayAfter('Sun Nov 13 08:49:37 1994'));
+        $future = time() + 3600;
+        self::assertSame(30000, $this->delayAfter(gmdate('l, d-M-y H:i:s \G\M\T', $future)));
+        $asctime = gmdate('D M ', $future) . sprintf('%2d', gmdate('j', $future)) . gmdate(' H:i:s Y', $future);
+        self::assertSame(30000, $this->delayAfter($asctime));
+    }
+
+    public function testMalformedObsoleteDatesUseBackoff(): void
+    {
+        foreach (['Monday, 06-Nov-94 08:49:37 GMT', 'Sun Nov 6 08:49:37 1994', 'Sun Feb 30 08:49:37 1994'] as $date) {
+            self::assertSame(100, $this->delayAfter($date, 100, 100));
+        }
+    }
+
+    public function testRfc850CenturyChangesOnlyBeyondFiftyYears(): void
+    {
+        $now = gmmktime(12, 0, 0, 1, 1, 2026);
+        $limit = gmmktime(12, 0, 0, 1, 1, 2076);
+        $past = gmmktime(12, 0, 1, 1, 1, 1976);
+        $format = 'l, d-M-y H:i:s \G\M\T';
+
+        self::assertSame(($limit - $now) * 1000, RetryAfter::milliseconds(gmdate($format, $limit), $now));
+        self::assertSame(0, RetryAfter::milliseconds(gmdate($format, $past), $now));
+    }
+
     public function testBackoffIsExponentialAndCapped(): void
     {
         $queue = array_merge(array_fill(0, 5, new Response(500)), [self::ok()]);
@@ -172,6 +204,20 @@ final class RetryTest extends TestCase
 
         self::assertSame(200, $response->status());
         self::assertSame(['PAYLOAD', 'PAYLOAD'], $bodies);
+    }
+
+    public function testUploadClosedAfterTheFirstAttemptIsNotRetried(): void
+    {
+        $client = $this->client([new Response(503), self::ok()])->retry(1, 0);
+        $response = $client->put('/upload', [
+            'body' => 'PAYLOAD',
+            'on_stats' => static function (TransferStats $stats): void {
+                $stats->getRequest()->getBody()->close();
+            },
+        ]);
+
+        self::assertSame(503, $response->status());
+        self::assertCount(1, $this->sent);
     }
 
     public function testRetryRestoresTheOriginalPositionForHandlersThatReadFromTheCursor(): void

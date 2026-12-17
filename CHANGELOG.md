@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.0.0-RC6
+
+### Security
+
+- Enforce the response size limit on decoded writes to PHP stream wrappers, including `php://output`,
+  even when the response has no `Content-Length`. Refuse sinks that cannot be counted.
+- Honor `auth => null` on a request to suppress client credentials, including through `getClient()`.
+
+### Fixed
+
+- Deliver only the final response to caller-owned streams and `php://output` when custom middleware
+  retries a transfer with redirects disabled.
+- Accept RFC 850 and asctime dates in `Retry-After` and cap long numeric delays.
+
 ## 5.0.0-RC5
 
 ### Security

@@ -25,6 +25,8 @@ foreach (array_slice($argv, 1) as $step) {
         'redirect' => ["302 Found\r\nLocation: /next", 'redirecting'],
         'retry' => ['503 Service Unavailable', 'maintenance'],
         'partial' => ['200 OK', 'incomplete'],
+        'gzip' => ["200 OK\r\nContent-Encoding: gzip", gzencode(str_repeat('x', 1024))],
+        'unknown-length' => ['200 OK', 'unannounced'],
         'no-content' => ['204 No Content', ''],
         'cached' => ['304 Not Modified', ''],
         'empty' => ['200 OK', ''],
@@ -32,6 +34,7 @@ foreach (array_slice($argv, 1) as $step) {
         'ok' => ['200 OK', 'ok'],
     };
     $length = $step === 'partial' ? 100 : strlen($body);
-    fwrite($connection, "HTTP/1.1 {$status}\r\nContent-Length: {$length}\r\nConnection: close\r\n\r\n{$body}");
+    $headers = in_array($step, ['gzip', 'unknown-length'], true) ? '' : "Content-Length: {$length}\r\n";
+    fwrite($connection, "HTTP/1.1 {$status}\r\n{$headers}Connection: close\r\n\r\n{$body}");
     fclose($connection);
 }

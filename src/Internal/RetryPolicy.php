@@ -21,7 +21,6 @@ use Psr\Http\Message\ResponseInterface;
 final class RetryPolicy
 {
     private const array IDEMPOTENT_METHODS = ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'];
-    private const string HTTP_DATE = 'D, d M Y H:i:s \G\M\T';
 
     /** Guzzle omits the response from the delay callback when a handler rejects with an HTTP status. */
     private ?int $retryAfter = null;
@@ -71,6 +70,7 @@ final class RetryPolicy
             return false;
         }
 
+        // The handler or on_stats may have closed the body since we saved its position.
         $body = $request->getBody();
         if (!$body->isSeekable()) {
             return false;
@@ -79,7 +79,9 @@ final class RetryPolicy
             $body->seek($this->bodyPosition);
         }
 
-        $this->retryAfter = $response !== null ? self::parseRetryAfter($response) : null;
+        $this->retryAfter = $response === null
+            ? null
+            : RetryAfter::milliseconds($response->getHeaderLine('Retry-After'), time());
         return true;
     }
 
@@ -109,28 +111,5 @@ final class RetryPolicy
 
         $delay = (int) min($this->maxDelay, $this->baseDelay * 2 ** min($retries - 1, 30));
         return $delay + min($this->maxDelay - $delay, random_int(0, intdiv($delay, 10)));
-    }
-
-    /**
-     * @return int|null Delay in milliseconds, or null when the header is absent or invalid
-     */
-    private static function parseRetryAfter(ResponseInterface $response): ?int
-    {
-        $value = trim($response->getHeaderLine('Retry-After'));
-        if ($value === '') {
-            return null;
-        }
-
-        if (preg_match('/^\d{1,10}$/D', $value) === 1) {
-            return (int) min(PHP_INT_MAX, (int) $value * 1000);
-        }
-
-        // Round-trip the date because PHP silently normalizes invalid dates and mismatched weekdays.
-        $date = \DateTimeImmutable::createFromFormat(self::HTTP_DATE, $value, new \DateTimeZone('UTC'));
-        if ($date === false || $date->format(self::HTTP_DATE) !== $value) {
-            return null;
-        }
-
-        return (int) min(PHP_INT_MAX, max(0, $date->getTimestamp() - time()) * 1000);
     }
 }

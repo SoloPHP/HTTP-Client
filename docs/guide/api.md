@@ -103,7 +103,7 @@ public function send(RequestInterface $request, array $options = []): HttpRespon
 `$uri` is resolved against the base URI. `$options` apply to this request only:
 
 - `headers` take precedence over client headers with the same name. They are checked before Guzzle sees them, by the rule of `withHeaders()`, which is Guzzle 8's: a value is a string or a non-empty list of strings. `'headers' => null` drops the client's headers for this request, but not its credentials.
-- An `Authorization` header or an `auth` option takes precedence over the client's credentials and is sent to any host.
+- An explicit `Authorization` header or request-specific credentials take precedence and can be sent to any host. Set `'auth' => null` or `'auth' => false` to omit the client's credentials for one request. An explicit `Authorization` header still applies.
 - `multipart` is prepared like the [multipart helpers](#multipart-helpers): `File` objects are accepted as contents, array contents become nested fields, names and file names are percent-encoded, and part headers are validated. Each part needs `name` and `contents`; `filename` must be a string and `headers` an array, and neither can be combined with array contents.
 
 | Exception | Thrown when |
@@ -180,7 +180,7 @@ public function getConfig(?string $option = null): mixed
 
 `getClient()` returns the Guzzle client of this instance, built on first use and kept. Requests sent through it pass the same handler stack, so credentials, retries, logging and redaction apply, but the responses are plain PSR-7 responses and the exceptions are Guzzle's own, redacted.
 
-`getConfig()` returns Guzzle's `Client::getConfig()`. The client's credentials do not appear in it: `Authorization` is absent from `headers`, and `auth` is absent once the client has taken it over.
+`getConfig()` returns the Guzzle configuration without the client's credentials or its internal authentication marker. When the client manages credentials, the underlying `getClient()->getConfig('auth')` can contain a non-secret marker. This lets the middleware distinguish an omitted option from a request that explicitly sets `auth` to `null`.
 
 ### Other methods
 
@@ -335,5 +335,5 @@ The URI and the error message are redacted as described in [Redaction](details.m
 - NTLM requires the cURL extension. Without cURL the client uses Guzzle's Digest middleware for requests to the configured origin. A request's own `auth` option follows Guzzle 8, which supports Basic and Digest.
 - `withPublicHostsOnly()` needs the cURL handler to pin connections. Guzzle's stream handler, which serves requests with the `stream` option, refuses restricted requests with an `HttpClientException`.
 - `withPublicHostsOnly()` resolves host names with a blocking DNS lookup, bounded by the system resolver's timeouts rather than the `timeout` option. An asynchronous request resolves its host when it starts.
-- With redirects or retries enabled, a PHP resource or PSR-7 `sink` receives only the final response, copied in chunks. A file path receives direct writes. See [Download destinations](details.md#download-destinations).
+- With redirects, retries, custom middleware or a custom `HandlerStack`, a PHP resource, a PSR-7 stream or `php://output` receives only the final response, copied in chunks. A file path receives direct writes. See [Download destinations](details.md#download-destinations).
 - `withMaxResponseSize()` counts the body that the handler writes to the `sink` option, which Guzzle's cURL and stream handlers and its `MockHandler` all do. The client also enforces the limit when copying the final body to a caller-owned stream. A custom handler that bypasses both writes can only be checked by `Content-Length`.

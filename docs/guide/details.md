@@ -38,6 +38,7 @@ src/
     ├── IpAddress.php               IP literals in hosts, and which addresses are public
     ├── Headers.php                 Header validation and case-insensitive merging
     ├── Multipart.php               Multipart fields and parts, checked before any file is opened
+    ├── RetryAfter.php              Delay in seconds or an HTTP date from Retry-After
     ├── RetryPolicy.php             Which attempts are retried, and the delay before each
     ├── PublicHostGuard.php         The public-host check, DNS lookup and connection pinning
     ├── ResponseSizeLimit.php       The response size limit: Content-Length and the counted sink
@@ -94,6 +95,8 @@ The credential is added to a request when:
 - the request's scheme, host and port equal those of the base URI. Letter case and default ports do not matter, so `https://API.example.com:443/` is the origin of `https://api.example.com/v1/`. A subdomain, `http` instead of `https` or another port is a different origin,
 
 and the request does not bring its own credentials: an `Authorization` header or an `auth` option passed with the request is sent as given, to any host, and the client adds nothing.
+
+Use `['auth' => null]` or `['auth' => false]` to omit client credentials for one request. This also works through `getClient()`. An explicit `Authorization` header on that request still applies.
 
 Redirects never carry client credentials to another origin, with or without a base URI. They are added before Guzzle follows redirects, Guzzle removes the `Authorization` header and cURL credentials on a cross-origin hop, and a later hop back to the origin does not get them again. Guzzle 8 also drops a request's own `auth` option on a cross-origin hop.
 
@@ -155,9 +158,11 @@ The sink option keeps its meaning: a path is opened as Guzzle opens it, a resour
 
 A file path in `sink` lets the transport write directly to disk, including during retries. Each new download opens the path for replacement. If a redirect or retry ends in a bodyless 204 or 304, the stream handler also clears the preceding attempt's data.
 
-A PHP resource or PSR-7 stream cannot always be truncated or rewound. When redirects are enabled (the default) or the client uses `retry()`, each attempt gets its own temporary response body. Guzzle normally uses `php://temp`, which spills to disk for large responses. The client copies the final body in chunks to your stream at its current position, then rewinds it if possible. Use an empty destination for a standalone download. The client leaves PHP resources open.
+With `withMaxResponseSize()`, the client also counts writes to `php://output`, `php://memory` and `php://temp`. Other string destinations need a valid parent directory. For a different stream wrapper, pass an open resource or PSR-7 stream. If the client cannot count the writes, it rejects the request before sending it.
 
-A final HTTP error also reaches the sink when `http_errors` is enabled. An interrupted transfer that gets retried leaves no partial data in the destination stream. A failure writing the final copy raises `RequestException` and does not repeat the network request. For direct writes to a stream, disable redirects and leave retries off. With `stream => true`, read the response body directly.
+A PHP resource, PSR-7 stream or `php://output` cannot always be truncated or rewound. When redirects are enabled (the default) or the client uses `retry()`, each attempt gets its own temporary response body. With `withMiddleware()` or a custom `HandlerStack`, the client takes the same precaution because the stack can repeat a request. Guzzle normally uses `php://temp`, which spills to disk for large responses. The client copies the final body in chunks to your stream at its current position, then rewinds it if possible. Use an empty destination for a standalone download. The client leaves PHP resources open.
+
+A final HTTP error also reaches the sink when `http_errors` is enabled. An interrupted transfer that gets retried leaves no partial data in the destination stream. A failure writing the final copy raises `RequestException` and does not repeat the network request. For direct writes to a stream, disable redirects and use a client without retries, custom middleware or a custom handler stack. With `stream => true`, read the response body directly.
 
 ## Retries
 
@@ -184,7 +189,7 @@ Before retry *n*, the client waits `min($maxDelayMs, $delayMs × 2ⁿ⁻¹)` mil
 | `retry(5, 1000)` | 1000–1100 ms | 2000–2200 ms | 4000–4400 ms | 8000–8800 ms | 16000–17600 ms |
 | `retry(5, 100, 300)` | 100–110 ms | 200–220 ms | 300 ms | 300 ms | 300 ms |
 
-When the response that triggers a retry has a valid `Retry-After` header, its value replaces the computed delay, capped at `$maxDelayMs` and without jitter. Two forms are valid: a number of seconds, up to ten digits, and an IMF-fixdate such as `Wed, 21 Oct 2015 07:28:00 GMT`, where a date in the past means no wait. Any other value, such as `-1`, `1.5` or an obsolete date format, is ignored, and the computed delay applies. These rules also apply when a handler reports an HTTP status through a `BadResponseException`. The wait itself uses Guzzle's `delay` option.
+A valid `Retry-After` replaces the computed delay, capped at `$maxDelayMs` without jitter. The client accepts a non-negative integer number of seconds and all three [HTTP date formats](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). IMF-fixdate, RFC 850 and asctime all use UTC. An RFC 850 timestamp more than 50 years ahead refers to the previous century. A past date means no wait. Invalid values such as `-1`, `1.5` or impossible calendar dates leave the computed delay in place. The same rules apply when a handler reports an HTTP status through a `BadResponseException`. Guzzle applies the wait through its `delay` option.
 
 ## Multipart
 

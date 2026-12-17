@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\HttpClient\Internal;
 
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\LazyOpenStream;
@@ -70,12 +71,12 @@ final readonly class ResponseSizeLimit
                 };
             }
 
-            $complete = null;
             if (($options['stream'] ?? false) === true) {
                 $complete = static fn(mixed $response): mixed => $response instanceof ResponseInterface
                     ? $response->withBody(new SizeLimitedStream($response->getBody(), $limit, true, $request))
                     : $response;
-            } elseif (($sink = self::sink($options['sink'] ?? null)) !== null) {
+            } else {
+                $sink = self::sink($options['sink'] ?? null, $request);
                 $limited = $this->limitWrites($request, $sink);
                 $options['sink'] = $limited;
                 // After the last write, release the counter and the request body it holds.
@@ -116,18 +117,20 @@ final readonly class ResponseSizeLimit
         return strlen($length) === strlen($max) ? strcmp($length, $max) > 0 : strlen($length) > strlen($max);
     }
 
-    /**
-     * Leave invalid sinks for Guzzle to refuse.
-     */
-    private static function sink(mixed $sink): ?StreamInterface
-    {
+    /** StreamHandler accepts wrapper URLs without a directory. Never pass an uncounted sink through. */
+    private static function sink(
+        #[\SensitiveParameter] mixed $sink,
+        #[\SensitiveParameter] RequestInterface $request
+    ): StreamInterface {
         return match (true) {
             $sink === null => Utils::streamFor(Utils::tryFopen('php://temp', 'w+')),
-            $sink instanceof StreamInterface => $sink,
             // A resource stays the caller's to close, as Guzzle leaves it.
-            is_resource($sink) => BorrowedStream::wrap($sink),
-            is_string($sink) && is_dir(dirname($sink)) => new LazyOpenStream($sink, 'w+'),
-            default => null,
+            $sink instanceof StreamInterface, is_resource($sink) => BorrowedStream::wrap($sink),
+            is_string($sink) && (
+                preg_match('~^php://(?:output|memory|temp(?:/maxmemory:\d+)?)$~iD', $sink) === 1
+                || is_dir(dirname($sink))
+            ) => new LazyOpenStream($sink, 'w+'),
+            default => throw new RequestException('Cannot open a size-limited response sink', $request),
         };
     }
 

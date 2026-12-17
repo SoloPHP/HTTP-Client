@@ -431,12 +431,15 @@ class HttpClient implements ClientInterface
         return $this->send($request, ['allow_redirects' => false, 'http_errors' => false])->toPsrResponse();
     }
 
-    /**
-     * Proxies Guzzle's Client::getConfig().
-     */
+    /** Keep the internal auth marker out of the public configuration. */
     public function getConfig(?string $option = null): mixed
     {
-        return $this->client()->getConfig($option);
+        $value = $this->client()->getConfig($option);
+        if ($option === null && is_array($value) && ($value['auth'] ?? null) === Credentials::USE_CLIENT_AUTH) {
+            unset($value['auth']);
+        }
+
+        return $option === 'auth' && $value === Credentials::USE_CLIENT_AUTH ? null : $value;
     }
 
     /**
@@ -490,10 +493,16 @@ class HttpClient implements ClientInterface
             ? clone $this->handler
             : HandlerStack::create($this->handler);
 
-        // Outside both Guzzle's redirects and our retries, including calls through getClient().
-        $stack->unshift(new FinalResponseSink($this->retryMiddleware !== null, $this->responseSizeLimit), 'solo_sink');
+        // A custom middleware or stack can retry even when our own retry policy is off.
+        $mayRetry = $this->retryMiddleware !== null
+            || $this->middlewares !== []
+            || $this->handler instanceof HandlerStack;
+        $stack->unshift(new FinalResponseSink($mayRetry, $this->responseSizeLimit), 'solo_sink');
 
+        $config = $this->config;
+        $config['handler'] = $stack;
         if ($this->credentials !== null) {
+            $config['auth'] ??= Credentials::USE_CLIENT_AUTH;
             // Outer layer: credentials are added once, to the initial request only, so Guzzle's
             // redirect middleware strips them on cross-origin hops.
             $stack->unshift($this->credentials->middleware($this->origin), 'solo_auth');
@@ -527,7 +536,7 @@ class HttpClient implements ClientInterface
 
         // Guzzle validates the client options when the client is built.
         // @phpstan-ignore argument.type
-        return new Client(array_merge($this->config, ['handler' => $stack]));
+        return new Client($config);
     }
 
     /**

@@ -307,6 +307,45 @@ final class CredentialsTest extends TestCase
         }
     }
 
+    public function testNullAuthSuppressesOnlyTheCurrentRequestsClientToken(): void
+    {
+        $client = $this->client([self::ok(), self::ok(), self::ok(), self::ok()])->withToken('CLIENT');
+
+        $client->get('/anonymous', ['auth' => null]);
+        $client->sendAsync(new Request('GET', '/anonymous'), ['auth' => null])->wait();
+        $client->getClient()->request('GET', '/anonymous', ['auth' => null]);
+        $client->get('/private');
+
+        foreach ([0, 1, 2] as $index) {
+            self::assertFalse($this->sentRequest($index)->hasHeader('Authorization'));
+        }
+        self::assertSame('Bearer CLIENT', $this->sentRequest(3)->getHeaderLine('Authorization'));
+        self::assertArrayNotHasKey('auth', $this->sent[3]['options']);
+        self::assertNull($client->getConfig('auth'));
+        self::assertArrayNotHasKey('auth', $client->getConfig());
+    }
+
+    public function testDisablingBasicAuthKeepsExplicitHeaders(): void
+    {
+        $client = $this->client([self::ok(), self::ok(), self::ok()], config: ['auth' => ['user', 'pass']]);
+        $client->get('/', ['auth' => null]);
+        $client->get('/', ['auth' => false]);
+        $client->get('/', ['auth' => null, 'headers' => ['Authorization' => 'Bearer EXPLICIT']]);
+
+        self::assertFalse($this->sentRequest(0)->hasHeader('Authorization'));
+        self::assertFalse($this->sentRequest(1)->hasHeader('Authorization'));
+        self::assertSame('Bearer EXPLICIT', $this->sentRequest(2)->getHeaderLine('Authorization'));
+    }
+
+    public function testNullAuthDisablesDigestEvenWhenChallenged(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([$challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+        self::assertSame(401, $client->get('/', ['auth' => null])->status());
+        self::assertCount(1, $this->sent);
+        self::assertArrayNotHasKey('curl', $this->sent[0]['options']);
+    }
+
     public function testPerRequestAuthOptionTakesPrecedence(): void
     {
         $this->client([self::ok()])->withToken('CLIENT-TOKEN')->get('/', ['auth' => ['user', 'pass']]);
