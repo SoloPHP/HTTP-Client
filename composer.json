@@ -26,9 +26,9 @@
   },
   "require": {
     "php": "^8.3",
-    "guzzlehttp/guzzle": "^8.3",
-    "guzzlehttp/promises": "^3.1",
-    "guzzlehttp/psr7": "^3.2",
+    "guzzlehttp/guzzle": "^8.8.1",
+    "guzzlehttp/promises": "^3.2",
+    "guzzlehttp/psr7": "^3.6.2",
     "psr/http-client": "^1.0",
     "psr/log": "^3.0"
   },

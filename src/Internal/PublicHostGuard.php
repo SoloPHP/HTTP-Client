@@ -18,21 +18,29 @@ use Solo\HttpClient\Exception\BlockedHostException;
  *
  * @internal
  */
-final class PublicHostGuard
+final readonly class PublicHostGuard
 {
-    /**
-     * @param (callable(string): mixed)|null $resolver null for DNS, see dns()
-     * @param array<array-key, string> $redactions See Redactor::redactions()
-     */
-    public static function middleware(?callable $resolver, #[\SensitiveParameter] array $redactions): callable
+    /** @var (\Closure(string): mixed)|null */
+    private ?\Closure $resolver;
+
+    /** @param (callable(string): mixed)|null $resolver null for DNS, see dns() */
+    public function __construct(?callable $resolver)
     {
-        return static fn(callable $handler): callable => static function (
+        if (!\defined('CURLOPT_CONNECT_TO')) {
+            throw new \LogicException('withPublicHostsOnly() requires the cURL extension');
+        }
+
+        $this->resolver = $resolver === null ? null : $resolver(...);
+    }
+
+    public function middleware(#[\SensitiveParameter] Redactor $redactor): callable
+    {
+        return fn(callable $handler): callable => function (
             #[\SensitiveParameter] RequestInterface $request,
             #[\SensitiveParameter] array $options
         ) use (
             $handler,
-            $resolver,
-            $redactions
+            $redactor
         ) {
             $host = $request->getUri()->getHost();
             if ($host === '') {
@@ -45,7 +53,7 @@ final class PublicHostGuard
                 $literal !== null => [$literal],
                 // An IPv6 address with a zone, or an IPvFuture literal: neither names an address to check.
                 str_starts_with($host, '[') => [],
-                default => self::resolve($resolver, $host, $options['force_ip_resolve'] ?? null),
+                default => $this->resolve($host, $options['force_ip_resolve'] ?? null),
             };
 
             if ($addresses === []) {
@@ -65,7 +73,7 @@ final class PublicHostGuard
             }
 
             // Thrown rather than returned, so retries and the log line, which wait on the promise, skip it.
-            throw self::refusal($request, $host, $literal, $addresses[0], $redactions);
+            throw self::refusal($request, $host, $literal, $addresses[0], $redactor);
         };
     }
 
@@ -103,13 +111,12 @@ final class PublicHostGuard
     }
 
     /**
-     * @param (callable(string): mixed)|null $resolver
      * @return list<string> Addresses in canonical form and in the resolver's order, narrowed to the family
      *     that force_ip_resolve asks for
      */
-    private static function resolve(?callable $resolver, #[\SensitiveParameter] string $host, mixed $family): array
+    private function resolve(#[\SensitiveParameter] string $host, mixed $family): array
     {
-        $resolved = $resolver === null ? self::dns($host, $family) : $resolver($host);
+        $resolved = $this->resolver === null ? self::dns($host, $family) : ($this->resolver)($host);
         if (!is_array($resolved)) {
             throw new \UnexpectedValueException('The host resolver must return a list of IP addresses');
         }
@@ -132,15 +139,12 @@ final class PublicHostGuard
         return $addresses;
     }
 
-    /**
-     * @param array<array-key, string> $redactions
-     */
     private static function refusal(
         #[\SensitiveParameter] RequestInterface $request,
         #[\SensitiveParameter] string $host,
         #[\SensitiveParameter] ?string $literal,
         #[\SensitiveParameter] string $address,
-        #[\SensitiveParameter] array $redactions
+        #[\SensitiveParameter] Redactor $redactor
     ): BlockedHostException {
         $reason = match (true) {
             $literal === null => "{$host} resolves to {$address}, which is not a public address",
@@ -150,7 +154,7 @@ final class PublicHostGuard
 
         return new BlockedHostException(
             $request,
-            'HTTP request refused: ' . Redactor::secrets($reason, $redactions),
+            'HTTP request refused: ' . $redactor->secrets($reason),
             $host,
             $address
         );

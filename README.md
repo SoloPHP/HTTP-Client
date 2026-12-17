@@ -12,7 +12,7 @@ Immutable PSR-18 HTTP client for PHP, built on Guzzle 8. Every configuration cal
 composer require solophp/http-client
 ```
 
-Requires PHP 8.3+ and Guzzle 8.3+.
+Requires PHP 8.3+ and Guzzle 8.8.1+.
 
 ## Example
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Solo\HttpClient\Internal;
 
 use GuzzleHttp\Psr7\StreamDecoratorTrait;
+use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\StreamInterface;
 use Solo\HttpClient\Exception\ResponseTooLargeException;
 
@@ -21,14 +22,11 @@ final class SizeLimitedStream implements StreamInterface
 
     private int $bytes = 0;
 
-    /**
-     * @param \Closure(): ResponseTooLargeException $tooLarge
-     */
     public function __construct(
         private StreamInterface $stream,
         private readonly int $limit,
         private readonly bool $countReads,
-        private readonly \Closure $tooLarge
+        #[\SensitiveParameter] private readonly RequestInterface $request
     ) {
         // A streamed body is counted by its position, from wherever the stream stands when it arrives.
         if ($countReads && $stream->isSeekable()) {
@@ -75,7 +73,7 @@ final class SizeLimitedStream implements StreamInterface
     {
         $this->bytes += $bytes;
         if ($this->bytes > $this->limit) {
-            throw ($this->tooLarge)();
+            throw new ResponseTooLargeException($this->request, $this->limit);
         }
     }
 }

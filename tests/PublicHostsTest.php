@@ -8,6 +8,7 @@ use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Uri;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Psr\Http\Client\RequestExceptionInterface;
 use Solo\HttpClient\Exception\BlockedHostException;
 use Solo\HttpClient\Exception\HttpClientException;
@@ -19,6 +20,7 @@ use Solo\HttpClient\HttpClient;
  * withPublicHostsOnly(): URLs from users reach public addresses only, on every redirect hop and every retry,
  * and a second DNS answer cannot swap in another address after the check (DNS rebinding).
  */
+#[RequiresPhpExtension('curl')]
 final class PublicHostsTest extends TestCase
 {
     private const string PUBLIC_V4 = '93.184.216.34';

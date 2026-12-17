@@ -5,32 +5,23 @@ declare(strict_types=1);
 namespace Solo\HttpClient;
 
 use GuzzleHttp\Client;
-use GuzzleHttp\Exception\ConnectTimeoutException;
 use GuzzleHttp\Exception\GuzzleException;
-use GuzzleHttp\Exception\NetworkTimeoutException as GuzzleNetworkTimeoutException;
-use GuzzleHttp\Exception\ResponseTimeoutException as GuzzleResponseTimeoutException;
-use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Multiplexing;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Exception\MalformedUriException;
-use GuzzleHttp\Psr7\UriComparator;
 use GuzzleHttp\Psr7\Utils as Psr7Utils;
 use GuzzleHttp\Utils;
 use Psr\Http\Client\ClientInterface;
-use Psr\Http\Client\NetworkExceptionInterface;
-use Psr\Http\Client\RequestExceptionInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\UriInterface;
 use Psr\Log\LoggerInterface;
-use Solo\HttpClient\Exception\HttpClientException;
-use Solo\HttpClient\Exception\NetworkException;
-use Solo\HttpClient\Exception\NetworkTimeoutException;
-use Solo\HttpClient\Exception\RequestException;
-use Solo\HttpClient\Exception\ResponseTimeoutException;
 use Solo\HttpClient\Internal\CallbackLogger;
+use Solo\HttpClient\Internal\Credentials;
+use Solo\HttpClient\Internal\FinalResponseSink;
 use Solo\HttpClient\Internal\Headers;
 use Solo\HttpClient\Internal\Multipart;
 use Solo\HttpClient\Internal\PublicHostGuard;
@@ -38,6 +29,7 @@ use Solo\HttpClient\Internal\RedactingFormatter;
 use Solo\HttpClient\Internal\Redactor;
 use Solo\HttpClient\Internal\ResponseSizeLimit;
 use Solo\HttpClient\Internal\RetryPolicy;
+use Solo\HttpClient\Internal\TransferErrors;
 
 /**
  * Immutable: timeout(), retry() and with*() return a new instance and never change the current one.
@@ -57,20 +49,12 @@ class HttpClient implements ClientInterface
     private ?UriInterface $origin;
     /** @var list<array{callable, string}> */
     private array $middlewares = [];
-    /** @var list<string>|null Client-wide Authorization header */
-    private ?array $authorization = null;
-    /** @var array{int, string}|null Client-wide digest/NTLM credentials (CURLOPT_HTTPAUTH, CURLOPT_USERPWD) */
-    private ?array $curlAuth = null;
-    /** @var callable|null */
-    private $retryMiddleware = null;
+    private ?Credentials $credentials = null;
+    private ?RetryPolicy $retryMiddleware = null;
     private ?LoggerInterface $logger = null;
-    /** @var array<array-key, string> Secrets to mask in logs and exception messages, for strtr() */
-    private array $redactions = [];
-    private bool $publicHostsOnly = false;
-    /** @var (callable(string): list<string>)|null Host resolver of withPublicHostsOnly(); null for DNS */
-    private $hostResolver = null;
-    /** Limit of withMaxResponseSize() in bytes; null while it is off */
-    private ?int $maxResponseSize = null;
+    private Redactor $redactor;
+    private ?PublicHostGuard $publicHostGuard = null;
+    private ?ResponseSizeLimit $responseSizeLimit = null;
 
     /**
      * @param array<string, mixed> $config Guzzle options; a custom "handler" is honored
@@ -85,7 +69,7 @@ class HttpClient implements ClientInterface
             'http_errors' => false,
         ], $config);
 
-        $handler = $config['handler'] ?? Utils::chooseHandler();
+        $handler = $config['handler'] ?? self::defaultHandler($config);
         if (!is_callable($handler)) {
             throw new \InvalidArgumentException('Handler must be callable');
         }
@@ -99,10 +83,15 @@ class HttpClient implements ClientInterface
         $this->origin = ($baseUri instanceof UriInterface || is_string($baseUri)) && (string) $baseUri !== ''
             ? Psr7Utils::uriFor($baseUri)
             : null;
+        $this->redactor = new Redactor();
         $this->handler = $handler;
         $this->config = $config;
         $this->applyHeaders($headers);
-        $this->extractAuthOption();
+        $credentials = Credentials::fromOption($config['auth'] ?? null);
+        if ($credentials !== null) {
+            $this->credentials = $credentials;
+            unset($this->config['auth']);
+        }
 
         // Built eagerly here (unlike clones), so invalid config fails at construction.
         $this->client();
@@ -155,7 +144,7 @@ class HttpClient implements ClientInterface
         #[\SensitiveParameter] string $username,
         #[\SensitiveParameter] string $password
     ): static {
-        return $this->withHeaders(['Authorization' => self::basicAuthorization($username, $password)]);
+        return $this->withHeaders(['Authorization' => Credentials::basicAuthorization($username, $password)]);
     }
 
     /**
@@ -175,7 +164,7 @@ class HttpClient implements ClientInterface
 
         $clone = clone $this;
         $clone->retryMiddleware = $maxRetries > 0
-            ? RetryPolicy::middleware($maxRetries, $delayMs, $maxDelayMs, $retryNonIdempotent)
+            ? new RetryPolicy($maxRetries, $delayMs, $maxDelayMs, $retryNonIdempotent)
             : null;
         return $clone;
     }
@@ -197,7 +186,7 @@ class HttpClient implements ClientInterface
     public function withRedaction(#[\SensitiveParameter] string ...$secrets): static
     {
         $clone = clone $this;
-        $clone->redactions += Redactor::redactions(...$secrets);
+        $clone->redactor = $this->redactor->withSecrets(...$secrets);
         return $clone;
     }
 
@@ -222,13 +211,9 @@ class HttpClient implements ClientInterface
      */
     public function withPublicHostsOnly(?callable $resolver = null): static
     {
-        if (!\defined('CURLOPT_CONNECT_TO')) {
-            throw new \LogicException('withPublicHostsOnly() requires the cURL extension');
-        }
-
+        $guard = new PublicHostGuard($resolver);
         $clone = clone $this;
-        $clone->publicHostsOnly = true;
-        $clone->hostResolver = $resolver;
+        $clone->publicHostGuard = $guard;
         return $clone;
     }
 
@@ -239,12 +224,9 @@ class HttpClient implements ClientInterface
      */
     public function withMaxResponseSize(int $bytes): static
     {
-        if ($bytes < 0) {
-            throw new \InvalidArgumentException('The response size limit must not be negative');
-        }
-
+        $limit = new ResponseSizeLimit($bytes);
         $clone = clone $this;
-        $clone->maxResponseSize = $bytes;
+        $clone->responseSizeLimit = $limit;
         return $clone;
     }
 
@@ -408,17 +390,9 @@ class HttpClient implements ClientInterface
         #[\SensitiveParameter] array $options = []
     ): PromiseInterface {
         return $this->dispatch(
-            static function (
-                Client $client,
-                #[\SensitiveParameter] array $options
-            ) use (
-                $method,
-                $uri
-            ): PromiseInterface {
-                // Guzzle validates the request options when it builds the request.
-                // @phpstan-ignore argument.type
-                return $client->requestAsync($method, $uri, $options);
-            },
+            static fn(Client $client, #[\SensitiveParameter] array $options): PromiseInterface =>
+                // @phpstan-ignore argument.type (Guzzle validates the request options)
+                $client->requestAsync($method, $uri, $options),
             $options
         );
     }
@@ -441,16 +415,9 @@ class HttpClient implements ClientInterface
         #[\SensitiveParameter] array $options = []
     ): PromiseInterface {
         return $this->dispatch(
-            static function (
-                Client $client,
-                #[\SensitiveParameter] array $options
-            ) use (
-                $request
-            ): PromiseInterface {
-                // Guzzle validates the request options when it sends the request.
-                // @phpstan-ignore argument.type
-                return $client->sendAsync($request, $options);
-            },
+            static fn(Client $client, #[\SensitiveParameter] array $options): PromiseInterface =>
+                // @phpstan-ignore argument.type (Guzzle validates the request options)
+                $client->sendAsync($request, $options),
             $options
         );
     }
@@ -488,6 +455,30 @@ class HttpClient implements ClientInterface
         return $this->client();
     }
 
+    /**
+     * Guzzle consumes these options when creating its default transport. Once we supply our own stack
+     * it treats the transport as custom and rejects connection limits. Create it just once for all clones.
+     *
+     * @param array<string, mixed> $config
+     */
+    private static function defaultHandler(#[\SensitiveParameter] array &$config): callable
+    {
+        $options = [];
+        foreach (['max_host_connections', 'max_total_connections', 'max_idle_handles', 'transport_sharing'] as $key) {
+            if (isset($config[$key])) {
+                $options[$key] = $config[$key];
+                unset($config[$key]);
+            }
+        }
+
+        // Only NONE configures the transport. It also remains a request default.
+        if (($config['multiplex'] ?? null) === Multiplexing::NONE) {
+            $options['multiplex'] = Multiplexing::NONE;
+        }
+
+        return Utils::chooseHandler($options);
+    }
+
     private function client(): Client
     {
         return $this->client ??= $this->buildClient();
@@ -499,18 +490,18 @@ class HttpClient implements ClientInterface
             ? clone $this->handler
             : HandlerStack::create($this->handler);
 
-        if ($this->authorization !== null || $this->curlAuth !== null) {
+        // Outside both Guzzle's redirects and our retries, including calls through getClient().
+        $stack->unshift(new FinalResponseSink($this->retryMiddleware !== null, $this->responseSizeLimit), 'solo_sink');
+
+        if ($this->credentials !== null) {
             // Outer layer: credentials are added once, to the initial request only, so Guzzle's
             // redirect middleware strips them on cross-origin hops.
-            $stack->unshift(
-                self::createAuthMiddleware($this->authorization, $this->curlAuth, $this->origin),
-                'solo_auth'
-            );
+            $stack->unshift($this->credentials->middleware($this->origin), 'solo_auth');
         }
 
         // Outermost layer: every failure leaves the stack already redacted, including the previous chain,
         // so it is safe to log even when taken from getClient() directly.
-        $stack->unshift(self::createRedactionMiddleware($this->redactions), 'solo_redact');
+        $stack->unshift(TransferErrors::middleware($this->redactor), 'solo_redact');
 
         foreach ($this->middlewares as [$middleware, $name]) {
             $stack->push($middleware, $name);
@@ -521,17 +512,17 @@ class HttpClient implements ClientInterface
         }
 
         if ($this->logger !== null) {
-            $stack->push(Middleware::log($this->logger, new RedactingFormatter($this->redactions)), 'solo_log');
+            $stack->push(Middleware::log($this->logger, new RedactingFormatter($this->redactor)), 'solo_log');
         }
 
-        if ($this->maxResponseSize !== null) {
+        if ($this->responseSizeLimit !== null) {
             // Inside retries, so every attempt counts from zero, and a refusal reaches them as it is.
-            $stack->push(ResponseSizeLimit::middleware($this->maxResponseSize), 'solo_max_response_size');
+            $stack->push($this->responseSizeLimit, 'solo_max_response_size');
         }
 
-        if ($this->publicHostsOnly) {
+        if ($this->publicHostGuard !== null) {
             // Innermost layer: every attempt of every redirect hop is checked and pinned as it reaches the handler.
-            $stack->push(PublicHostGuard::middleware($this->hostResolver, $this->redactions), 'solo_public_hosts');
+            $stack->push($this->publicHostGuard->middleware($this->redactor), 'solo_public_hosts');
         }
 
         // Guzzle validates the client options when the client is built.
@@ -555,34 +546,21 @@ class HttpClient implements ClientInterface
             $options['multipart'] = Multipart::prepare($options['multipart']);
         }
 
-        $redactions = $this->redactions;
+        $redactor = $this->redactor;
 
         try {
             $promise = $start($this->client(), $options);
         } catch (GuzzleException $e) {
             $promise = Create::rejectionFor($e);
         } catch (MalformedUriException $e) {
-            // A URL that does not parse is a failed request: URLs often come from users or from configuration.
-            $promise = Create::rejectionFor(new HttpClientException(
-                'HTTP request failed: ' . Redactor::message($e->getMessage(), $redactions),
-                0,
-                Redactor::exception($e, $redactions)
-            ));
+            $promise = Create::rejectionFor(TransferErrors::malformedUri($e, $redactor));
         }
 
         return $promise->then(
             static fn(mixed $result): mixed => $result instanceof ResponseInterface
                 ? new HttpResponse($result)
                 : $result,
-            static function (mixed $reason) use ($redactions): never {
-                if ($reason instanceof GuzzleException) {
-                    throw self::wrapException($reason, $redactions);
-                }
-                if ($reason instanceof \Throwable) {
-                    throw $reason;
-                }
-                throw new HttpClientException('HTTP request failed: ' . get_debug_type($reason));
-            }
+            static fn(#[\SensitiveParameter] mixed $reason): never => TransferErrors::reject($reason, $redactor)
         );
     }
 
@@ -594,162 +572,16 @@ class HttpClient implements ClientInterface
     }
 
     /**
-     * Validates headers and merges them into config case-insensitively. Authorization becomes the
-     * client-wide credential bound to the base_uri origin and replaces digest/NTLM credentials.
-     *
      * @param array<array-key, mixed> $headers
      */
     private function applyHeaders(#[\SensitiveParameter] array $headers): void
     {
-        /** @var array<string, string|list<string>> $existing */
+        /** @var array<array-key, string|list<string>> $existing */
         $existing = $this->config['headers'] ?? [];
 
-        foreach ($headers as $name => $value) {
-            $name = (string) $name;
-            $values = Headers::values($name, $value);
-            if (strcasecmp($name, 'Authorization') === 0) {
-                $this->authorization = $values;
-                $this->curlAuth = null;
-                continue;
-            }
-            $existing = Psr7Utils::caselessRemove([$name], $existing);
-            $existing[$name] = count($values) === 1 ? $values[0] : $values;
+        [$this->config['headers'], $authorization] = Headers::mergeDefaults($existing, $headers);
+        if ($authorization !== null) {
+            $this->credentials = Credentials::header($authorization);
         }
-
-        $this->config['headers'] = $existing;
-    }
-
-    /**
-     * Moves the "auth" option to the auth middleware, so it is bound to the base_uri origin.
-     */
-    private function extractAuthOption(): void
-    {
-        $auth = $this->config['auth'] ?? null;
-        if (!is_array($auth) || !is_string($auth[0] ?? null) || !is_string($auth[1] ?? null)) {
-            return;
-        }
-
-        $type = $auth[2] ?? 'basic';
-        $type = is_string($type) ? strtolower($type) : '';
-
-        if ($type === 'basic') {
-            $this->applyHeaders(['Authorization' => self::basicAuthorization($auth[0], $auth[1])]);
-        } elseif (($type === 'digest' || $type === 'ntlm') && \defined('CURLOPT_HTTPAUTH')) {
-            $this->authorization = null;
-            $this->curlAuth = [$type === 'digest' ? \CURLAUTH_DIGEST : \CURLAUTH_NTLM, "{$auth[0]}:{$auth[1]}"];
-        } else {
-            return;
-        }
-
-        unset($this->config['auth']);
-    }
-
-    /**
-     * RFC 7617: the user-id cannot contain a colon, and neither part can contain control characters.
-     * Guzzle applies the same rule to its "auth" option.
-     */
-    private static function basicAuthorization(
-        #[\SensitiveParameter] string $username,
-        #[\SensitiveParameter] string $password
-    ): string {
-        if (str_contains($username, ':') || preg_match('/[\x00-\x1F\x7F]/', $username . $password) !== 0) {
-            throw new \InvalidArgumentException(
-                'Basic auth credentials must not contain control characters, and the username must not contain a colon'
-            );
-        }
-
-        return 'Basic ' . base64_encode("{$username}:{$password}");
-    }
-
-    /**
-     * @param list<string>|null $authorization
-     * @param array{int, string}|null $curlAuth
-     */
-    private static function createAuthMiddleware(
-        #[\SensitiveParameter] ?array $authorization,
-        #[\SensitiveParameter] ?array $curlAuth,
-        ?UriInterface $origin
-    ): callable {
-        return static fn(callable $handler): callable => static function (
-            #[\SensitiveParameter] RequestInterface $request,
-            #[\SensitiveParameter] array $options
-        ) use (
-            $handler,
-            $authorization,
-            $curlAuth,
-            $origin
-        ) {
-            $sameOrigin = $origin === null || !UriComparator::isCrossOrigin($origin, $request->getUri());
-            // Credentials of the request itself, an Authorization header or the "auth" option, take precedence.
-            $ownCredentials = $request->hasHeader('Authorization') || isset($options['auth']);
-
-            if ($sameOrigin && !$ownCredentials) {
-                if ($authorization !== null) {
-                    $request = $request->withHeader('Authorization', $authorization);
-                }
-
-                $curl = is_array($options['curl'] ?? null) ? $options['curl'] : [];
-                if ($curlAuth !== null && !isset($curl[\CURLOPT_HTTPAUTH])) {
-                    $curl[\CURLOPT_HTTPAUTH] = $curlAuth[0];
-                    $curl[\CURLOPT_USERPWD] = $curlAuth[1];
-                    $options['curl'] = $curl;
-                }
-            }
-
-            return $handler($request, $options);
-        };
-    }
-
-    /**
-     * @param array<array-key, string> $redactions
-     */
-    private static function createRedactionMiddleware(#[\SensitiveParameter] array $redactions): callable
-    {
-        return static fn(callable $handler): callable => static function (
-            #[\SensitiveParameter] RequestInterface $request,
-            #[\SensitiveParameter] array $options
-        ) use (
-            $handler,
-            $redactions
-        ): PromiseInterface {
-            try {
-                $promise = Create::promiseFor($handler($request, $options));
-            } catch (\Exception $e) {
-                $promise = Create::rejectionFor($e);
-            }
-
-            // Only transfer exceptions are rebuilt (keeping their class); any other reason keeps its class
-            // and is redacted by wrapException().
-            return $promise->then(null, static fn(mixed $reason): PromiseInterface => Create::rejectionFor(
-                $reason instanceof TransferException ? Redactor::exception($reason, $redactions) : $reason
-            ));
-        };
-    }
-
-    /**
-     * Transfer errors arrive already redacted by the "solo_redact" middleware; the message is redacted
-     * again for the ones that never passed it (thrown before the request started, or left untouched
-     * because of an unexpected constructor). Guzzle's timeouts become the timeout classes; otherwise the PSR-18
-     * interfaces decide: Guzzle's NetworkException (no response) becomes NetworkException, its
-     * RequestException RequestException.
-     *
-     * @param array<array-key, string> $redactions
-     */
-    private static function wrapException(
-        GuzzleException $e,
-        #[\SensitiveParameter] array $redactions
-    ): HttpClientException {
-        $code = (int) $e->getCode();
-        $message = 'HTTP request failed: ' . Redactor::message($e->getMessage(), $redactions);
-
-        return match (true) {
-            $e instanceof ConnectTimeoutException, $e instanceof GuzzleNetworkTimeoutException
-                => new NetworkTimeoutException($e->getRequest(), $message, $code, $e),
-            $e instanceof GuzzleResponseTimeoutException
-                => new ResponseTimeoutException($e->getRequest(), $message, $code, $e),
-            $e instanceof NetworkExceptionInterface => new NetworkException($e->getRequest(), $message, $code, $e),
-            $e instanceof RequestExceptionInterface => new RequestException($e->getRequest(), $message, $code, $e),
-            default => new HttpClientException($message, $code, $e),
-        };
     }
 }

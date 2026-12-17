@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\HttpClient\Tests;
 
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Utils;
@@ -11,6 +12,7 @@ use Psr\Http\Client\RequestExceptionInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamInterface;
 use Solo\HttpClient\Exception\ResponseTooLargeException;
+use Solo\HttpClient\HttpClient;
 use Solo\HttpClient\HttpResponse;
 
 /**
@@ -107,6 +109,27 @@ final class ResponseSizeTest extends TestCase
         rewind($sink);
         self::assertSame(self::BODY, stream_get_contents($sink));
         fclose($sink);
+    }
+
+    public function testCompletedSinkDoesNotKeepTheUploadAlive(): void
+    {
+        // The cURL handler returns the sink as the response body. MockHandler returns a separate stream.
+        $handler = static function ($request, array $options) {
+            $sink = $options['sink'];
+            $sink->write('ok');
+            $sink->rewind();
+            return Create::promiseFor(new Response(200, [], $sink));
+        };
+        $client = HttpClient::create('https://api.test', ['handler' => $handler])->withMaxResponseSize(2);
+        $upload = Utils::streamFor('payload');
+        $reference = \WeakReference::create($upload);
+
+        $response = $client->post('/upload', ['body' => $upload]);
+        unset($upload);
+        gc_collect_cycles();
+
+        self::assertNull($reference->get());
+        self::assertSame('ok', $response->body());
     }
 
     public function testOwnOnHeadersStillRuns(): void

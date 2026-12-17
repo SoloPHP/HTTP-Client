@@ -77,7 +77,7 @@ for credentials, retries, uploads, logging and errors.
 
 ## Installation
 
-PHP **8.3+** is required, with Guzzle 8.3 or later.
+PHP **8.3+** is required, with Guzzle 8.8.1 or later.
 
 ```sh
 composer require solophp/http-client

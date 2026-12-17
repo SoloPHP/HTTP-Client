@@ -8,7 +8,8 @@ use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\NetworkException as GuzzleNetworkException;
 use GuzzleHttp\Exception\ResponseTransferException;
-use GuzzleHttp\Middleware;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\RetryMiddleware;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 
@@ -20,71 +21,94 @@ use Psr\Http\Message\ResponseInterface;
 final class RetryPolicy
 {
     private const array IDEMPOTENT_METHODS = ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'];
+    private const string HTTP_DATE = 'D, d M Y H:i:s \G\M\T';
 
-    public static function middleware(
-        int $maxRetries,
-        int $baseDelay,
-        int $maxDelay,
-        bool $retryNonIdempotent
-    ): callable {
-        return Middleware::retry(
-            static function (
-                int $retries,
-                #[\SensitiveParameter] RequestInterface $request,
-                ?ResponseInterface $response = null,
-                mixed $exception = null
-            ) use (
-                $maxRetries,
-                $retryNonIdempotent
-            ): bool {
-                // A consumed non-seekable body cannot be replayed: a retry would send it empty.
-                if ($retries >= $maxRetries || !$request->getBody()->isSeekable()) {
-                    return false;
-                }
+    /** Guzzle omits the response from the delay callback when a handler rejects with an HTTP status. */
+    private ?int $retryAfter = null;
+    private ?int $bodyPosition = null;
 
-                $idempotent = $retryNonIdempotent
-                    || in_array(strtoupper($request->getMethod()), self::IDEMPOTENT_METHODS, true);
+    public function __construct(
+        private readonly int $maxRetries,
+        private readonly int $baseDelay,
+        private readonly int $maxDelay,
+        private readonly bool $retryNonIdempotent
+    ) {
+    }
 
-                // A status a handler reports as an exception is judged by the status. Other response-aware
-                // failures (a transfer broken after the headers) are judged as network errors below.
-                if ($response === null && $exception instanceof BadResponseException) {
-                    $response = $exception->getResponse();
-                }
+    public function __invoke(callable $handler): callable
+    {
+        return function (
+            #[\SensitiveParameter] RequestInterface $request,
+            #[\SensitiveParameter] array $options
+        ) use (
+            $handler
+        ): PromiseInterface {
+            // The body cursor and Retry-After belong to one request, even during concurrent transfers.
+            $policy = clone $this;
+            $body = $request->getBody();
+            $policy->bodyPosition = $body->isSeekable() ? $body->tell() : null;
+            $retry = new RetryMiddleware($policy->prepareRetry(...), $handler, $policy->delay(...));
 
-                if ($response !== null) {
-                    $status = $response->getStatusCode();
-                    // 429 means the request was rejected without processing.
-                    return $status === 429 || ($idempotent && $status >= 500);
-                }
+            return $retry($request, $options);
+        };
+    }
 
-                if (!$exception instanceof \Throwable) {
-                    return false;
-                }
+    private function prepareRetry(
+        int $retries,
+        #[\SensitiveParameter] RequestInterface $request,
+        ?ResponseInterface $response,
+        mixed $exception
+    ): bool {
+        if ($retries < 0 || $retries >= $this->maxRetries || $this->bodyPosition === null) {
+            return false;
+        }
 
-                // Guzzle's ConnectException means the connection was never established (DNS, TCP connect,
-                // TLS setup, connect timeout): nothing was sent, so even POST and PATCH are safe to repeat.
-                if ($exception instanceof ConnectException) {
-                    return true;
-                }
+        // A broken response transfer is a network error. Only a completed response supplies a status.
+        if ($exception instanceof BadResponseException) {
+            $response = $exception->getResponse();
+        }
+        if (!$this->isRetryable($request, $response?->getStatusCode(), $exception)) {
+            return false;
+        }
 
-                // Any other failure without a response, or a response that broke off after its headers. A transfer
-                // that a callback, the sink or a response size limit stopped would only stop again.
-                return $idempotent && (
-                    $exception instanceof GuzzleNetworkException || $exception instanceof ResponseTransferException
-                );
-            },
-            static function (int $retries, ?ResponseInterface $response = null) use ($baseDelay, $maxDelay): int {
-                $retryAfter = $response !== null ? self::parseRetryAfter($response) : null;
-                if ($retryAfter !== null) {
-                    return min($retryAfter, $maxDelay);
-                }
+        $body = $request->getBody();
+        if (!$body->isSeekable()) {
+            return false;
+        }
+        if ($body->tell() !== $this->bodyPosition) {
+            $body->seek($this->bodyPosition);
+        }
 
-                $delay = (int) min($maxDelay, $baseDelay * 2 ** min($retries - 1, 30));
-                $delay += random_int(0, intdiv($delay, 10));
+        $this->retryAfter = $response !== null ? self::parseRetryAfter($response) : null;
+        return true;
+    }
 
-                return min($delay, $maxDelay);
-            }
-        );
+    private function isRetryable(
+        #[\SensitiveParameter] RequestInterface $request,
+        ?int $status,
+        mixed $exception
+    ): bool {
+        $idempotent = $this->retryNonIdempotent
+            || in_array(strtoupper($request->getMethod()), self::IDEMPOTENT_METHODS, true);
+
+        return match (true) {
+            $status !== null => $status === 429 || ($idempotent && $status >= 500),
+            // Only a failed connection guarantees that even a POST or PATCH was never sent.
+            $exception instanceof ConnectException => true,
+            $exception instanceof GuzzleNetworkException,
+            $exception instanceof ResponseTransferException => $idempotent,
+            default => false,
+        };
+    }
+
+    private function delay(int $retries): int
+    {
+        if ($this->retryAfter !== null) {
+            return min($this->retryAfter, $this->maxDelay);
+        }
+
+        $delay = (int) min($this->maxDelay, $this->baseDelay * 2 ** min($retries - 1, 30));
+        return $delay + min($this->maxDelay - $delay, random_int(0, intdiv($delay, 10)));
     }
 
     /**
@@ -97,16 +121,16 @@ final class RetryPolicy
             return null;
         }
 
-        if (preg_match('/^\d{1,10}$/', $value) === 1) {
-            return (int) $value * 1000;
+        if (preg_match('/^\d{1,10}$/D', $value) === 1) {
+            return (int) min(PHP_INT_MAX, (int) $value * 1000);
         }
 
-        // IMF-fixdate, e.g. "Wed, 21 Oct 2015 07:28:00 GMT"
-        $date = \DateTimeImmutable::createFromFormat('D, d M Y H:i:s \\G\\M\\T', $value, new \DateTimeZone('UTC'));
-        if ($date === false) {
+        // Round-trip the date because PHP silently normalizes invalid dates and mismatched weekdays.
+        $date = \DateTimeImmutable::createFromFormat(self::HTTP_DATE, $value, new \DateTimeZone('UTC'));
+        if ($date === false || $date->format(self::HTTP_DATE) !== $value) {
             return null;
         }
 
-        return max(0, $date->getTimestamp() - time()) * 1000;
+        return (int) min(PHP_INT_MAX, max(0, $date->getTimestamp() - time()) * 1000);
     }
 }

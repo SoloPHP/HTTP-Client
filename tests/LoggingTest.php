@@ -86,6 +86,20 @@ final class LoggingTest extends TestCase
         self::assertStringNotContainsString('SECRET-TOKEN', implode("\n", $lines));
     }
 
+    public function testRedactionRulesAccumulateOnlyOnTheConfiguredCopy(): void
+    {
+        $lines = [];
+        $base = $this->client([self::ok(), self::ok()])
+            ->withLogging(self::collectInto($lines))
+            ->withRedaction('first');
+
+        $base->withRedaction('second')->get('/first/second');
+        $base->get('/first/second');
+
+        self::assertStringContainsString('https://api.test/***/*** ', $lines[0]);
+        self::assertStringContainsString('https://api.test/***/second ', $lines[1]);
+    }
+
     public function testRedactionAlsoMasksUrlEncodedSecret(): void
     {
         $lines = [];

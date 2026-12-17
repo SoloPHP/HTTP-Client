@@ -15,10 +15,7 @@ use Psr\Http\Message\ResponseInterface;
  */
 final readonly class RedactingFormatter implements MessageFormatterInterface
 {
-    /**
-     * @param array<array-key, string> $redactions See Redactor::redactions()
-     */
-    public function __construct(#[\SensitiveParameter] private array $redactions)
+    public function __construct(#[\SensitiveParameter] private Redactor $redactor)
     {
     }
 
@@ -31,7 +28,7 @@ final readonly class RedactingFormatter implements MessageFormatterInterface
         $line = sprintf(
             '%s %s HTTP/%s %s',
             $request->getMethod(),
-            Redactor::uri($request->getUri(), $this->redactions),
+            $this->redactor->uri($request->getUri()),
             $request->getProtocolVersion(),
             $response !== null ? (string) $response->getStatusCode() : '-'
         );
@@ -41,7 +38,7 @@ final readonly class RedactingFormatter implements MessageFormatterInterface
         }
 
         if ($error !== null) {
-            $line .= ' ' . Redactor::message($error->getMessage(), $this->redactions);
+            $line .= ' ' . $this->redactor->message($error->getMessage());
         }
 
         return $line;

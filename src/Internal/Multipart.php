@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Solo\HttpClient\Internal;
 
+use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\StreamInterface;
 use Solo\HttpClient\File;
 
 /**
  * Flattens multipart data and prepares validated parts for Guzzle.
  *
+ * @phpstan-type Part array{name: string, contents: mixed, filename?: string, headers?: array<string, string>}
  * @internal
  */
 final class Multipart
@@ -29,25 +31,27 @@ final class Multipart
 
             if (is_array($value)) {
                 array_push($fields, ...self::fields($value, $name));
-            } elseif (
-                $value instanceof File
-                || $value instanceof StreamInterface
-                || is_resource($value)
-                || is_scalar($value)
-                || $value === null
-            ) {
-                $fields[] = ['name' => $name, 'contents' => $value];
-            } elseif ($value instanceof \Stringable) {
-                $fields[] = ['name' => $name, 'contents' => (string) $value];
             } else {
-                throw new \InvalidArgumentException(
-                    'Unsupported value for multipart field "' . HeaderParam::encode($name) . '": '
-                    . get_debug_type($value)
-                );
+                $fields[] = ['name' => $name, 'contents' => self::contents($name, $value)];
             }
         }
 
         return $fields;
+    }
+
+    private static function contents(string $name, #[\SensitiveParameter] mixed $value, bool $raw = false): mixed
+    {
+        return match (true) {
+            $value instanceof File, $value instanceof StreamInterface, $value === null,
+            is_string($value), is_bool($value), is_int($value), is_float($value) && is_finite($value),
+            is_resource($value) && get_resource_type($value) === 'stream' => $value,
+            // Guzzle also accepts streamed producers in a raw part.
+            $raw && ($value instanceof \Iterator || is_callable($value)) => $value,
+            $value instanceof \Stringable => (string) $value,
+            default => throw new \InvalidArgumentException(
+                'Unsupported value for multipart field "' . self::encodeParam($name) . '": ' . get_debug_type($value)
+            ),
+        };
     }
 
     /**
@@ -59,7 +63,7 @@ final class Multipart
      */
     public static function prepare(#[\SensitiveParameter] array $parts): array
     {
-        /** @var list<array{name: string, contents: mixed, filename?: string, headers?: array<string, string>}> */
+        /** @var list<Part> */
         $fields = [];
 
         foreach ($parts as $part) {
@@ -76,7 +80,8 @@ final class Multipart
                 continue;
             }
 
-            $field = ['name' => (string) $name, 'contents' => $part['contents']];
+            $name = (string) $name;
+            $field = ['name' => $name, 'contents' => self::contents($name, $part['contents'], raw: true)];
             if (isset($part['filename'])) {
                 if (!is_string($part['filename'])) {
                     throw new \InvalidArgumentException('Multipart "filename" must be a string');
@@ -96,26 +101,42 @@ final class Multipart
             $fields[] = $field;
         }
 
-        return array_map(
-            /** @param array{name: string, contents: mixed, filename?: string, headers?: array<string, string>} $part */
-            static function (array $part): array {
-                $file = $part['contents'];
-                if ($file instanceof File) {
-                    $part['contents'] = $file->openStream();
-                    $part['filename'] ??= $file->filename();
-                    if ($file->mimeType() !== null) {
-                        $part['headers'] = ['Content-Type' => $file->mimeType()] + ($part['headers'] ?? []);
-                    }
-                }
+        return array_map(self::openPart(...), $fields);
+    }
 
-                $part['name'] = HeaderParam::encode($part['name']);
-                if (isset($part['filename'])) {
-                    $part['filename'] = HeaderParam::encode($part['filename']);
-                }
+    /**
+     * @param Part $part
+     * @return array<string, mixed>
+     */
+    private static function openPart(#[\SensitiveParameter] array $part): array
+    {
+        $file = $part['contents'];
+        if ($file instanceof File) {
+            $part['contents'] = $file->openStream();
+            $part['filename'] ??= $file->filename();
+            if ($file->mimeType() !== null) {
+                $headers = Utils::caselessRemove(['Content-Type'], $part['headers'] ?? []);
+                $part['headers'] = ['Content-Type' => $file->mimeType()] + $headers;
+            }
+        } elseif (is_resource($file)) {
+            $part['contents'] = BorrowedStream::wrap($file);
+        }
 
-                return $part;
-            },
-            $fields
+        $part['name'] = self::encodeParam($part['name']);
+        if (isset($part['filename'])) {
+            $part['filename'] = self::encodeParam($part['filename']);
+        }
+
+        return $part;
+    }
+
+    /** Quoted multipart parameters must not allow quotes, escapes or new header lines. */
+    private static function encodeParam(string $value): string
+    {
+        return (string) preg_replace_callback(
+            '/["\\\\\x00-\x1F\x7F]/',
+            static fn(array $match): string => rawurlencode($match[0]),
+            $value
         );
     }
 }

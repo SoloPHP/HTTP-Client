@@ -76,6 +76,35 @@ final class CredentialsTest extends TestCase
         self::assertSame('Basic ' . base64_encode('user:pass'), $this->sentRequest(3)->getHeaderLine('Authorization'));
     }
 
+    public function testForeignDigestChallengeDoesNotReceiveClientCredentials(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([$challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+
+        self::assertSame(401, $client->get('https://other.test/')->status());
+        self::assertCount(1, $this->sent);
+        self::assertFalse($this->sentRequest()->hasHeader('Authorization'));
+    }
+
+    public function testTokenReplacesDigestOnlyOnTheConfiguredCopy(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([self::ok(), $challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+
+        $client->withToken('new')->get('/');
+        self::assertSame('Bearer new', $this->sentRequest()->getHeaderLine('Authorization'));
+        self::assertArrayNotHasKey('curl', $this->sent[0]['options']);
+
+        $response = $client->get('/');
+        if (\defined('CURLOPT_HTTPAUTH')) {
+            // MockHandler records the cURL options without performing a handshake.
+            self::assertSame('user:pass', $this->sent[1]['options']['curl'][\CURLOPT_USERPWD]);
+        } else {
+            self::assertSame(200, $response->status());
+            self::assertStringStartsWith('Digest ', $this->sentRequest(2)->getHeaderLine('Authorization'));
+        }
+    }
+
     public function testAuthorizationViaWithHeadersIsBoundToOrigin(): void
     {
         $this->client([self::ok()])->withHeaders(['AUTHORIZATION' => 'Bearer X'])->get('https://evil.test/');

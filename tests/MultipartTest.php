@@ -115,6 +115,58 @@ final class MultipartTest extends TestCase
         File::fromPath($this->tempFile('x'), 'a.txt', "text/plain\r\nX-Injected: yes");
     }
 
+    public function testMimeTypeParametersDoNotAcceptLineBreaksAsWhitespace(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        File::fromStream(Utils::streamFor('x'), 'a.txt', "text/plain;\r\n charset=utf-8");
+    }
+
+    public function testInvalidRawPartLeavesEarlierResourcesOpen(): void
+    {
+        foreach ([new \stdClass(), INF] as $invalid) {
+            $resource = Utils::tryFopen('php://temp', 'w+');
+            try {
+                $this->client([])->postAsync('/upload', ['multipart' => [
+                    ['name' => 'file', 'contents' => File::fromStream($resource, 'file.txt')],
+                    ['name' => 'invalid', 'contents' => $invalid],
+                ]]);
+                self::fail('Invalid contents must be rejected before opening any file');
+            } catch (\InvalidArgumentException) {
+                self::assertCount(0, $this->sent);
+            }
+            self::assertTrue(is_resource($resource));
+            fclose($resource);
+        }
+    }
+
+    public function testClosingTheMultipartBodyLeavesCallerResourcesOpen(): void
+    {
+        $first = Utils::tryFopen('php://temp', 'w+');
+        $second = Utils::tryFopen('php://temp', 'w+');
+        $this->client([self::ok()])->postMultipart('/upload', [
+            'a' => File::fromStream($first, 'a.txt'),
+            'b' => $second,
+        ]);
+
+        $this->sentRequest()->getBody()->close();
+        self::assertTrue(is_resource($first));
+        self::assertTrue(is_resource($second));
+        fclose($first);
+        fclose($second);
+    }
+
+    public function testFileMimeTypeOverridesPartHeaderRegardlessOfCase(): void
+    {
+        $this->client([self::ok()])->post('/upload', ['multipart' => [[
+            'name' => 'file',
+            'contents' => File::fromStream(Utils::streamFor('x'), 'a.txt', 'text/plain'),
+            'headers' => ['content-type' => 'text/html'],
+        ]]]);
+
+        self::assertStringContainsString('Content-Type: text/plain', $this->sentBody());
+        self::assertStringNotContainsString('text/html', $this->sentBody());
+    }
+
     public function testEmptyFilenameIsRejected(): void
     {
         $this->expectException(\InvalidArgumentException::class);

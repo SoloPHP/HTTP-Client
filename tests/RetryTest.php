@@ -8,6 +8,7 @@ use GuzzleHttp\Exception\ConnectTimeoutException;
 use GuzzleHttp\Exception\RequestException as GuzzleRequestException;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Exception\ResponseTimeoutException;
+use GuzzleHttp\Exception\ServerException;
 use GuzzleHttp\Psr7\NoSeekStream;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Utils;
@@ -109,6 +110,24 @@ final class RetryTest extends TestCase
         }
     }
 
+    public function testInvalidCalendarDateFallsBackToBackoff(): void
+    {
+        self::assertSame(100, $this->delayAfter('Fri, 31 Feb 2023 10:00:00 GMT', 100, 100));
+    }
+
+    public function testRetryAfterIsHonoredWhenTheHandlerRejectsWithAnHttpStatus(): void
+    {
+        $failure = static fn(RequestInterface $r) => new ServerException(
+            'Try later',
+            $r,
+            new Response(503, ['Retry-After' => '2'])
+        );
+        $this->client([$failure, self::timeoutError(), self::ok()])->retry(2, 0)->get('/');
+
+        self::assertSame(2000, $this->sent[1]['options']['delay']);
+        self::assertSame(0, $this->sent[2]['options']['delay'], 'A network failure must not reuse Retry-After');
+    }
+
     public function testHttpDateRetryAfterIsSupported(): void
     {
         $delay = $this->delayAfter(gmdate('D, d M Y H:i:s \G\M\T', time() + 20));
@@ -152,6 +171,18 @@ final class RetryTest extends TestCase
         $response = $client->put('/x', ['body' => 'PAYLOAD']);
 
         self::assertSame(200, $response->status());
+        self::assertSame(['PAYLOAD', 'PAYLOAD'], $bodies);
+    }
+
+    public function testRetryRestoresTheOriginalPositionForHandlersThatReadFromTheCursor(): void
+    {
+        $bodies = [];
+        $client = $this->consumingClient([new Response(503), self::ok()], $bodies)->retry(1, 0);
+        $body = Utils::streamFor('prefix-PAYLOAD');
+        $body->seek(7);
+
+        $client->put('/x', ['body' => $body]);
+
         self::assertSame(['PAYLOAD', 'PAYLOAD'], $bodies);
     }
 
@@ -228,8 +259,7 @@ final class RetryTest extends TestCase
     }
 
     /**
-     * Records the body of each attempt as a transport sees it: seekable bodies are rewound first
-     * (as cURL does), a non-seekable one can be read only once.
+     * Consume the body from its current position, without rewinding it on behalf of the client.
      *
      * @param list<mixed> $queue
      * @param list<string> $bodies
@@ -240,11 +270,7 @@ final class RetryTest extends TestCase
 
         return new HttpClient('https://api.test', [
             'handler' => static function (RequestInterface $request, array $options) use ($recording, &$bodies) {
-                $body = $request->getBody();
-                if ($body->isSeekable()) {
-                    $body->rewind();
-                }
-                $bodies[] = $body->getContents();
+                $bodies[] = $request->getBody()->getContents();
                 return $recording($request, $options);
             },
         ]);

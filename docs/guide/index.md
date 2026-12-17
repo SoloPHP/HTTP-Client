@@ -8,7 +8,7 @@ well.
 
 ## Install
 
-PHP 8.3+ is required. Composer installs Guzzle 8.3+ with its PSR-7 and promise
+PHP 8.3+ is required. Composer installs Guzzle 8.8.1+ with its PSR-7 and promise
 libraries, `psr/http-client` and `psr/log` with the package.
 
 ```sh

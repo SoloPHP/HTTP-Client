@@ -32,15 +32,18 @@ src/
 │   ├── BlockedHostException.php    A host refused by withPublicHostsOnly()
 │   └── ResponseTooLargeException.php A response refused by withMaxResponseSize()
 └── Internal/
-    ├── HeaderParam.php             Percent-encoding of multipart names and file names
+    ├── BorrowedStream.php          PSR-7 wrappers for PHP streams owned by the caller
+    ├── Credentials.php             Client credentials and their origin check
+    ├── FinalResponseSink.php       Final response delivery across redirects and retries
     ├── IpAddress.php               IP literals in hosts, and which addresses are public
-    ├── Headers.php                 Header names and values, checked without echoing them
+    ├── Headers.php                 Header validation and case-insensitive merging
     ├── Multipart.php               Multipart fields and parts, checked before any file is opened
     ├── RetryPolicy.php             Which attempts are retried, and the delay before each
     ├── PublicHostGuard.php         The public-host check, DNS lookup and connection pinning
     ├── ResponseSizeLimit.php       The response size limit: Content-Length and the counted sink
     ├── SizeLimitedStream.php       A sink or streamed body that counts its bytes
-    ├── Redactor.php                Masking of URLs, secrets and exception chains
+    ├── Redactor.php                Masking of URLs and configured secrets
+    ├── TransferErrors.php          Redaction of exception chains and mapping to PSR-18 errors
     ├── RedactingFormatter.php      The log line
     └── CallbackLogger.php          The logger of withLogging() for a callable or error_log()
 ```
@@ -53,6 +56,7 @@ Each copy of the client builds its Guzzle client when it sends its first request
 |---|---|---|
 | Redaction | `solo_redact` | Rebuilds failed transfer exceptions with redacted messages and previous chain |
 | Credentials | `solo_auth` | Adds client credentials to requests for the origin |
+| Final response sink | `solo_sink` | Delivers the final body to a caller-owned stream once redirects and retries finish |
 | Guzzle defaults | `http_errors`, `allow_redirects`, `auth`, `cookies`, `prepare_body` | As `HandlerStack::create()` sets them up; `auth` applies a request's own `auth` option |
 | Your middleware | the names given to `withMiddleware()` | In the order added |
 | Retries | `solo_retry` | Present after `retry()` |
@@ -70,7 +74,7 @@ The order has these consequences:
 - The response size limit applies to every attempt of every redirect hop on its own. A refused response reaches the retry layer as `ResponseTooLargeException`, which it does not retry, and is logged.
 - When a request sets `http_errors`, retries still see the response, and the status turns into an exception after the last attempt.
 
-When the `handler` option is a `HandlerStack`, each build works on a copy and your stack is never changed. A plain callable is wrapped with `HandlerStack::create()`. The handler itself, Guzzle's default or yours, is created once and shared by every copy of the client.
+When the `handler` option is a `HandlerStack`, each build works on a copy and your stack is never changed. A plain callable is wrapped with `HandlerStack::create()`. The handler itself, Guzzle's default or yours, is created once and shared by every copy of the client. Connection limits and transport sharing apply to the shared default handler.
 
 ## Credentials and origins
 
@@ -78,7 +82,7 @@ Client credentials come from:
 
 - `withToken()`, `withBasicAuth()` or an `Authorization` header in `withHeaders()`;
 - an `Authorization` header in the constructor's `headers` option;
-- the constructor's `auth` option. Basic credentials become an `Authorization` header; digest and NTLM credentials become the cURL options `CURLOPT_HTTPAUTH` and `CURLOPT_USERPWD`.
+- the constructor's `auth` option. Basic credentials become an `Authorization` header. With cURL, Digest and NTLM credentials become the options `CURLOPT_HTTPAUTH` and `CURLOPT_USERPWD`. Without cURL, Guzzle handles Digest after the same origin check.
 
 Basic credentials follow RFC 7617: the username cannot contain a colon, which would split it, and neither part can contain a control character. Guzzle 8 applies the same rule to its `auth` option.
 
@@ -145,7 +149,15 @@ After `withMaxResponseSize()`, each attempt of each redirect hop counts its own 
 2. The body is counted as the handler writes it to the `sink` option, after decoding: with `decode_content`, Guzzle's default, a gzip body counts as the bytes it expands to, not the bytes received. A write that would go past the limit refuses the response, and the sink never receives it, so a file sink holds at most the limit.
 3. With the `stream` option the body is not written to a sink. It is counted as you read it, by the position reached, so a body read again after a seek is not counted twice; the read that goes past the limit throws, and asks the body for no more than one byte past it.
 
-The sink option keeps its meaning: a path is opened as Guzzle opens it, a resource stays yours to close, a stream receives the body. Without one, the body goes to a `php://temp` stream as it does in Guzzle. A refused response throws `ResponseTooLargeException`, is not retried and, after `withLogging()`, is logged as a failure.
+The sink option keeps its meaning: a path is opened as Guzzle opens it, a resource stays yours to close, a stream receives the body. Without one, the body goes to a `php://temp` stream as it does in Guzzle. Once the transfer completes, the sink no longer holds a reference to the uploaded request body. A refused response throws `ResponseTooLargeException`, is not retried and, after `withLogging()`, is logged as a failure.
+
+### Download destinations
+
+A file path in `sink` lets the transport write directly to disk, including during retries. Each new download opens the path for replacement. If a redirect or retry ends in a bodyless 204 or 304, the stream handler also clears the preceding attempt's data.
+
+A PHP resource or PSR-7 stream cannot always be truncated or rewound. When redirects are enabled (the default) or the client uses `retry()`, each attempt gets its own temporary response body. Guzzle normally uses `php://temp`, which spills to disk for large responses. The client copies the final body in chunks to your stream at its current position, then rewinds it if possible. Use an empty destination for a standalone download. The client leaves PHP resources open.
+
+A final HTTP error also reaches the sink when `http_errors` is enabled. An interrupted transfer that gets retried leaves no partial data in the destination stream. A failure writing the final copy raises `RequestException` and does not repeat the network request. For direct writes to a stream, disable redirects and leave retries off. With `stream => true`, read the response body directly.
 
 ## Retries
 
@@ -162,7 +174,7 @@ The sink option keeps its meaning: a path is opened as Guzzle opens it, a resour
 - "Not sent" means Guzzle's `ConnectException`, `ConnectTimeoutException` included: Guzzle 8 throws it only while the connection is being established, before any byte of the request is sent, from its cURL and stream handlers alike.
 - A response that breaks off after its headers, Guzzle's `ResponseTransferException`, is judged as a network error, not by its status: the body never arrived.
 - A transfer that an `on_headers` or `progress` callback, a failing sink or the response size limit stopped would only stop again, and so would a request that Guzzle refuses, such as one with an unsupported scheme: none is retried.
-- A request whose body is not seekable, such as a stream that can be read only once, is never retried: the retry would send an empty body.
+- Before each retry the client restores the original position of the request body. A body that can only be read once prevents retries.
 - `$maxRetries` counts retries, so `retry(3)` allows four attempts.
 
 Before retry *n*, the client waits `min($maxDelayMs, $delayMs × 2ⁿ⁻¹)` milliseconds plus a random jitter of up to 10% of that value, and never more than `$maxDelayMs`:
@@ -172,7 +184,7 @@ Before retry *n*, the client waits `min($maxDelayMs, $delayMs × 2ⁿ⁻¹)` mil
 | `retry(5, 1000)` | 1000–1100 ms | 2000–2200 ms | 4000–4400 ms | 8000–8800 ms | 16000–17600 ms |
 | `retry(5, 100, 300)` | 100–110 ms | 200–220 ms | 300 ms | 300 ms | 300 ms |
 
-When the response that triggers a retry has a valid `Retry-After` header, its value replaces the computed delay, capped at `$maxDelayMs` and without jitter. Two forms are valid: a number of seconds, up to ten digits, and an IMF-fixdate such as `Wed, 21 Oct 2015 07:28:00 GMT`, where a date in the past means no wait. Any other value, such as `-1`, `1.5` or an obsolete date format, is ignored, and the computed delay applies. The wait itself uses Guzzle's `delay` option.
+When the response that triggers a retry has a valid `Retry-After` header, its value replaces the computed delay, capped at `$maxDelayMs` and without jitter. Two forms are valid: a number of seconds, up to ten digits, and an IMF-fixdate such as `Wed, 21 Oct 2015 07:28:00 GMT`, where a date in the past means no wait. Any other value, such as `-1`, `1.5` or an obsolete date format, is ignored, and the computed delay applies. These rules also apply when a handler reports an HTTP status through a `BadResponseException`. The wait itself uses Guzzle's `delay` option.
 
 ## Multipart
 
@@ -188,7 +200,7 @@ The multipart helpers turn a field map into parts: nested arrays become `name[ke
 | Where | What is masked |
 |---|---|
 | The URI in a log line | Query values become `***` (`?page=***&q=***`, and a bare value such as `?SECRET` becomes `?***`); user info and the fragment are removed; then registered secrets |
-| Exception messages and log errors | Every absolute URL in the text, treated like the URI above, not only the request URI: redirect targets and effective URLs appear in Guzzle messages too; then registered secrets |
+| Exception messages and log errors | Every absolute URL in the text, including redirect targets and effective URLs. Malformed URLs are masked in full. Registered secrets are masked as well |
 | Previous exceptions | The whole chain. A Guzzle transfer exception keeps its class, request and response; a non-Guzzle exception with something to mask becomes a `RuntimeException` whose message starts with its original class name |
 | Stack traces | The client's parameters that can carry secrets are `#[\SensitiveParameter]`, so PHP records them as `SensitiveParameterValue` even when `zend.exception_ignore_args` is off |
 
@@ -206,7 +218,7 @@ The multipart helpers turn a field map into parts: nested arrays become `name[ke
 
 ## Testing
 
-`composer check` validates `composer.json` and runs PHPUnit, PHPStan at its maximum level on `src/`, and the PSR-12 check on `src/` and `tests/`. The suite replaces the network with Guzzle's `MockHandler` behind a recording handler, so every attempt, its options and its body are checked without a server, and retries run without sleeping. Public-host tests resolve names from a table, so they make no DNS lookups either. `.github/workflows/tests.yml` runs the check on PHP 8.3, 8.4 and 8.5, and on PHP 8.3 with the lowest version of every dependency. `.github/workflows/docs.yml` builds this site.
+`composer check` validates `composer.json` and runs PHPUnit, PHPStan at its maximum level on `src/`, and the PSR-12 check on `src/` and `tests/`. Most tests use Guzzle's `MockHandler` behind a recording handler. Download integration tests use `proc_open` to start a local HTTP server on an ephemeral loopback port. They exercise the installed transport without contacting an external service. Public-host tests resolve names from a table, so they make no DNS lookups either. `.github/workflows/tests.yml` runs the check on PHP 8.3, 8.4 and 8.5, on PHP 8.3 with the lowest version of every dependency, and on PHP 8.4 without cURL. Each job runs `composer audit`. `.github/workflows/docs.yml` builds this site.
 
 ## Verified behavior
 
@@ -223,5 +235,6 @@ The test suite checks, among other things:
 - masked query values and user info in log lines, PSR-3 levels, the default `error_log()` writer, path secrets and their URL-encoded forms in logs and exceptions;
 - redacted previous chains on synchronous and asynchronous paths, every Guzzle transfer branch keeping its class, request, code and response, timeouts caught as `TimeoutException`, a URL that does not parse failing as `HttpClientException` with secrets masked, untouched exceptions with nothing to hide, and the Guzzle client from `getClient()`;
 - after `withPublicHostsOnly()`: loopback, private, link-local, carrier-grade NAT, benchmarking, documentation, multicast and reserved IPv4 and IPv6 addresses refused before sending, written as dotted quads, in brackets, IPv4-mapped, as NAT64 or 6to4 addresses, and in numeric spellings such as `2130706433`, `0177.0.0.1` and `127.1`; public addresses and hosts that resolve to them pinned with `CURLOPT_CONNECT_TO`, with the URI and `Host` header unchanged; addresses that are not public skipped; `force_ip_resolve` honored; redirects to private addresses and to names that resolve to them refused, each hop pinned to its own address; DNS rebinding refused between redirect hops and between retries; failed lookups reported as `NetworkException` and retried; refusals neither retried nor logged, rejected on the asynchronous path, PSR-18 request exceptions with registered secrets masked in the message and in trace arguments, for a refusal and for a resolver that answers with something other than addresses; the Guzzle client from `getClient()` restricted as well; a `CURLOPT_CONNECT_TO` of the `curl` option replaced; and the stream handler refusing restricted requests;
+- download sinks across retries, redirects, incomplete transfers and empty final responses, including a non-seekable destination, an HTTP error and a failed write;
 - after `withMaxResponseSize()`: bodies up to the limit returned; a larger `Content-Length`, one past the integer range, and a body past the limit without one refused; `Content-Length` of HEAD and 304 responses ignored; refusals not retried and rejected on the asynchronous path; a path sink filled with the body and never past the limit, a resource sink left open, an `on_headers` callback of your own still called, and a streamed body counted as it is read, by its position from where it arrives and after a seek, and never asked for more than one byte past the limit;
 - the PSR-18 interface, responses for error statuses, network and request exceptions, asynchronous errors and responses wrapped like synchronous ones, rejected magic calls, `head()`, `send()` and `getConfig()`.

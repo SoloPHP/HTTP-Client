@@ -1,6 +1,6 @@
 # Public API reference
 
-This reference describes Solo HTTP Client 5.0: PHP 8.3+, `guzzlehttp/guzzle` 8.3+, `guzzlehttp/psr7` 3.2+, `guzzlehttp/promises` 3.1+, `psr/http-client` 1.0, `psr/log` 3.0 and the `Solo\HttpClient` namespace. [Getting started](index.md) walks through the setup, and [Behavior in detail](details.md) explains the rules below.
+This reference describes Solo HTTP Client 5.0: PHP 8.3+, `guzzlehttp/guzzle` 8.8.1+, `guzzlehttp/psr7` 3.6.2+, `guzzlehttp/promises` 3.2+, `psr/http-client` 1.0, `psr/log` 3.0 and the `Solo\HttpClient` namespace. [Getting started](index.md) walks through the setup, and [Behavior in detail](details.md) explains the rules below.
 
 | Type | Role |
 |---|---|
@@ -37,7 +37,7 @@ public static function create(string $baseUri = '', array $config = []): self
 | `timeout` | `30` | Seconds for the whole transfer |
 | `http_errors` | `false` | 4xx and 5xx responses are returned, not thrown |
 | `headers` | none | Must be an array; validated like `withHeaders()`. `Authorization` becomes the client's credential |
-| `auth` | none | `[$user, $password]`, optionally with `'basic'`, `'digest'` or `'ntlm'`. Taken over by the client and bound to the origin. Basic credentials follow the rule of `withBasicAuth()`; digest and NTLM become cURL options |
+| `auth` | none | `[$user, $password]`, optionally with `'basic'`, `'digest'` or `'ntlm'`. Taken over by the client and bound to the origin. Basic credentials follow the rule of `withBasicAuth()`. cURL handles Digest and NTLM when installed |
 | `handler` | Guzzle's default | A callable handler or a `HandlerStack`, created once and shared by every copy |
 
 Any other option, such as `connect_timeout`, `verify`, `proxy`, `cookies` or `allow_redirects`, reaches Guzzle unchanged. The constructor builds the Guzzle client at once, so an invalid option fails there. A non-callable `handler`, non-array `headers` or an invalid header throws `InvalidArgumentException`.
@@ -235,7 +235,7 @@ public function mimeType(): ?string
 
 `fromPath()` attaches a local file. The path is resolved with `realpath()` and must be a readable regular file; the resolved path is opened when the request is sent. The default file name is the base name of `$path` as given, so a symlink is sent under its own name. A colon inside a name is fine: `report:2024.txt` is a local file.
 
-`fromStream()` attaches a PSR-7 stream or a stream resource, read when the request is sent.
+`fromStream()` attaches a PSR-7 stream or a stream resource, read when the request is sent. PHP stream resources passed for an upload remain yours to close.
 
 | `InvalidArgumentException` | Cause |
 |---|---|
@@ -332,7 +332,8 @@ The URI and the error message are redacted as described in [Redaction](details.m
 - Stack traces hide the client's parameters that carry secrets. Arguments of your own functions, and of Guzzle's that it does not mark, stay visible unless `zend.exception_ignore_args` is on, as it is in `php.ini-production`.
 - `getRequest()` returns the request with all its headers, `Authorization` included. Do not serialize it into logs.
 - POST and PATCH are recognized as unsent through Guzzle's `ConnectException`. A custom handler must report connection failures with it for those retries to happen.
-- Digest and NTLM credentials set on the client need the cURL extension. A request's own `auth` option follows Guzzle 8, which implements Digest itself and has no NTLM.
+- NTLM requires the cURL extension. Without cURL the client uses Guzzle's Digest middleware for requests to the configured origin. A request's own `auth` option follows Guzzle 8, which supports Basic and Digest.
 - `withPublicHostsOnly()` needs the cURL handler to pin connections. Guzzle's stream handler, which serves requests with the `stream` option, refuses restricted requests with an `HttpClientException`.
 - `withPublicHostsOnly()` resolves host names with a blocking DNS lookup, bounded by the system resolver's timeouts rather than the `timeout` option. An asynchronous request resolves its host when it starts.
-- `withMaxResponseSize()` counts the body that the handler writes to the `sink` option, which Guzzle's cURL and stream handlers and its `MockHandler` all do. A handler of your own that returns a body without writing the sink is checked by `Content-Length` only.
+- With redirects or retries enabled, a PHP resource or PSR-7 `sink` receives only the final response, copied in chunks. A file path receives direct writes. See [Download destinations](details.md#download-destinations).
+- `withMaxResponseSize()` counts the body that the handler writes to the `sink` option, which Guzzle's cURL and stream handlers and its `MockHandler` all do. The client also enforces the limit when copying the final body to a caller-owned stream. A custom handler that bypasses both writes can only be checked by `Content-Length`.

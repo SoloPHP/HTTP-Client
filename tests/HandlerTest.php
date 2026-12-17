@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Utils;
 use Psr\Http\Message\RequestInterface;
 use Solo\HttpClient\HttpClient;
 
@@ -66,6 +67,41 @@ final class HandlerTest extends TestCase
         foreach ($clones as $clone) {
             self::assertSame($handlerOf($original), $handlerOf($clone));
         }
+    }
+
+    public function testDefaultTransportOptionsReachOneHandlerSharedByClones(): void
+    {
+        $calls = [];
+        Utils::setDefaultHandlerFactory(static function (array $options) use (&$calls): MockHandler {
+            $calls[] = $options;
+            return new MockHandler([self::ok('first'), self::ok('second')]);
+        });
+
+        try {
+            $options = [
+                'max_idle_handles' => 2,
+                'max_total_connections' => 5,
+                'max_host_connections' => 3,
+                'multiplex' => 'none',
+                'transport_sharing' => 'handler_prefer',
+            ];
+            $client = new HttpClient('https://api.test', $options);
+            self::assertSame('first', $client->get('/')->body());
+            self::assertSame('second', $client->timeout(2)->get('/')->body());
+            self::assertSame('none', $client->getConfig('multiplex'));
+            self::assertCount(1, $calls);
+            self::assertEquals($options, $calls[0]);
+        } finally {
+            Utils::setDefaultHandlerFactory(null);
+        }
+    }
+
+    public function testPublicHostGuardRequiresConnectionPinning(): void
+    {
+        if (!\defined('CURLOPT_CONNECT_TO')) {
+            $this->expectException(\LogicException::class);
+        }
+        self::assertInstanceOf(HttpClient::class, $this->client([])->withPublicHostsOnly());
     }
 
     public function testNonCallableHandlerIsRejected(): void

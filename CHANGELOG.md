@@ -1,5 +1,29 @@
 # Changelog
 
+## 5.0.0-RC5
+
+### Security
+
+- Require Guzzle 8.8.1 or later to address [GHSA-jxpx-53gf-mvvw](https://github.com/guzzle/guzzle/security/advisories/GHSA-jxpx-53gf-mvvw).
+- Bind Digest credentials to the base origin even when PHP runs without cURL.
+- Mask malformed URLs and query values containing apostrophes in logs and exception messages.
+
+### Performance
+
+- Merge default headers in linear time while keeping the last spelling and value of each name.
+
+### Fixed
+
+- Write only the final response to a PHP resource or PSR-7 `sink` across retries and redirects. A shorter
+  response no longer contains trailing bytes from a discarded response. File paths still receive direct
+  writes, including the fix for a redirect followed by a bodyless response with Guzzle's stream handler.
+- Apply connection limits, transport sharing and multiplexing settings to the shared default handler.
+- Honor `Retry-After` on HTTP status exceptions, ignore invalid calendar dates and restore the original
+  request body position before each retry.
+- Validate multipart contents before opening files, preserve caller-owned PHP streams, reject line breaks in
+  MIME parameters and apply a file's MIME type once regardless of header casing.
+- Release the uploaded request body after a size-limited download completes.
+
 ## 5.0.0-RC4
 
 ### Fixed

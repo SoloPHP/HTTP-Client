@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Solo\HttpClient\Internal;
 
 /**
- * Validates header names and values without exposing secret values in errors.
+ * Validates and merges headers without exposing secret values in errors.
  *
  * @internal
  */
@@ -42,6 +42,43 @@ final class Headers
         }
 
         return $values;
+    }
+
+    /**
+     * Keep the last spelling and position of each name. Return Authorization separately so the client
+     * can bind it to an origin instead of passing it to Guzzle as a default header.
+     *
+     * @param array<array-key, string|list<string>> $defaults
+     * @param array<array-key, mixed> $headers
+     * @return array{array<array-key, string|list<string>>, ?list<string>}
+     */
+    public static function mergeDefaults(
+        #[\SensitiveParameter] array $defaults,
+        #[\SensitiveParameter] array $headers
+    ): array {
+        $names = [];
+        foreach ($defaults as $name => $_) {
+            $names[strtolower((string) $name)] = $name;
+        }
+
+        $authorization = null;
+        foreach ($headers as $name => $value) {
+            $name = (string) $name;
+            $values = self::values($name, $value);
+            $key = strtolower($name);
+            if ($key === 'authorization') {
+                $authorization = $values;
+                continue;
+            }
+
+            if (isset($names[$key])) {
+                unset($defaults[$names[$key]]);
+            }
+            $names[$key] = $name;
+            $defaults[$name] = count($values) === 1 ? $values[0] : $values;
+        }
+
+        return [$defaults, $authorization];
     }
 
     /**

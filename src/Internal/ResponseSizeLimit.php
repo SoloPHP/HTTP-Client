@@ -6,7 +6,6 @@ namespace Solo\HttpClient\Internal;
 
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
-use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\LazyOpenStream;
 use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\RequestInterface;
@@ -22,23 +21,35 @@ use Solo\HttpClient\Exception\ResponseTooLargeException;
  *
  * @internal
  */
-final class ResponseSizeLimit
+final readonly class ResponseSizeLimit
 {
     /** Statuses whose Content-Length describes a body they do not carry */
     private const array BODILESS_STATUSES = [204, 304];
 
-    public static function middleware(int $limit): callable
+    public function __construct(private int $limit)
     {
-        return static fn(callable $handler): callable => static function (
+        if ($limit < 0) {
+            throw new \InvalidArgumentException('The response size limit must not be negative');
+        }
+    }
+
+    public function limitWrites(
+        #[\SensitiveParameter] RequestInterface $request,
+        #[\SensitiveParameter] StreamInterface $sink
+    ): StreamInterface {
+        return new SizeLimitedStream($sink, $this->limit, false, $request);
+    }
+
+    public function __invoke(callable $handler): callable
+    {
+        $limit = $this->limit;
+        return function (
             #[\SensitiveParameter] RequestInterface $request,
             #[\SensitiveParameter] array $options
         ) use (
             $handler,
             $limit
         ): PromiseInterface {
-            $tooLarge = static fn(): ResponseTooLargeException => new ResponseTooLargeException($request, $limit);
-            $streamed = ($options['stream'] ?? false) === true;
-
             $onHeaders = $options['on_headers'] ?? null;
             // An invalid on_headers is left for Guzzle to refuse.
             if ($onHeaders === null || is_callable($onHeaders)) {
@@ -48,11 +59,10 @@ final class ResponseSizeLimit
                 ) use (
                     $request,
                     $limit,
-                    $onHeaders,
-                    $tooLarge
+                    $onHeaders
                 ): void {
                     if (self::announcesMore($request, $response, $limit)) {
-                        throw $tooLarge();
+                        throw new ResponseTooLargeException($request, $limit);
                     }
                     if ($onHeaders !== null) {
                         $onHeaders($response, ...$rest);
@@ -60,14 +70,23 @@ final class ResponseSizeLimit
                 };
             }
 
-            if (!$streamed) {
-                $options['sink'] = self::limitedSink($options['sink'] ?? null, $limit, $tooLarge);
+            $complete = null;
+            if (($options['stream'] ?? false) === true) {
+                $complete = static fn(mixed $response): mixed => $response instanceof ResponseInterface
+                    ? $response->withBody(new SizeLimitedStream($response->getBody(), $limit, true, $request))
+                    : $response;
+            } elseif (($sink = self::sink($options['sink'] ?? null)) !== null) {
+                $limited = $this->limitWrites($request, $sink);
+                $options['sink'] = $limited;
+                // After the last write, release the counter and the request body it holds.
+                $complete = static fn(mixed $response): mixed =>
+                    $response instanceof ResponseInterface && $response->getBody() === $limited
+                        ? $response->withBody($sink)
+                        : $response;
             }
 
             return Create::promiseFor($handler($request, $options))->then(
-                static fn(mixed $response): mixed => $streamed && $response instanceof ResponseInterface
-                    ? $response->withBody(new SizeLimitedStream($response->getBody(), $limit, true, $tooLarge))
-                    : $response,
+                $complete,
                 // The handler reports the refusal wrapped in its own exception: the caller gets the refusal itself.
                 static fn(mixed $reason): PromiseInterface => Create::rejectionFor(self::refusal($reason) ?? $reason)
             );
@@ -98,43 +117,27 @@ final class ResponseSizeLimit
     }
 
     /**
-     * The sink option as a stream counting what is written to it. A path whose directory does not exist, or a
-     * value of another type, is left for Guzzle to refuse.
-     *
-     * @param \Closure(): ResponseTooLargeException $tooLarge
+     * Leave invalid sinks for Guzzle to refuse.
      */
-    private static function limitedSink(mixed $sink, int $limit, \Closure $tooLarge): mixed
+    private static function sink(mixed $sink): ?StreamInterface
     {
-        $stream = match (true) {
+        return match (true) {
             $sink === null => Utils::streamFor(Utils::tryFopen('php://temp', 'w+')),
             $sink instanceof StreamInterface => $sink,
             // A resource stays the caller's to close, as Guzzle leaves it.
-            is_resource($sink) => self::borrowed($sink),
+            is_resource($sink) => BorrowedStream::wrap($sink),
             is_string($sink) && is_dir(dirname($sink)) => new LazyOpenStream($sink, 'w+'),
             default => null,
         };
-
-        return $stream === null ? $sink : new SizeLimitedStream($stream, $limit, false, $tooLarge);
-    }
-
-    /**
-     * @param resource $resource
-     */
-    private static function borrowed($resource): StreamInterface
-    {
-        $stream = Utils::streamFor($resource);
-
-        return FnStream::decorate($stream, ['close' => static function () use ($stream): void {
-            $stream->detach();
-        }]);
     }
 
     private static function refusal(mixed $reason): ?ResponseTooLargeException
     {
-        for ($e = $reason instanceof \Throwable ? $reason : null; $e !== null; $e = $e->getPrevious()) {
-            if ($e instanceof ResponseTooLargeException) {
-                return $e;
+        while ($reason instanceof \Throwable) {
+            if ($reason instanceof ResponseTooLargeException) {
+                return $reason;
             }
+            $reason = $reason->getPrevious();
         }
 
         return null;

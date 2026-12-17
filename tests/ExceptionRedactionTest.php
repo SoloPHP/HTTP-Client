@@ -66,6 +66,33 @@ final class ExceptionRedactionTest extends TestCase
         }
     }
 
+    public function testUrlsInErrorsAreMaskedEvenWhenMalformedOrContainingAnApostrophe(): void
+    {
+        $lines = [];
+        $failure = static fn(RequestInterface $r) => new ConnectException(
+            "Failed for {$r->getUri()} via https://user:PASSWORD@host:99999/x?key=OTHER-SECRET",
+            $r
+        );
+        $client = $this->client([$failure])->withLogging(static function (string $line) use (&$lines): void {
+            $lines[] = $line;
+        });
+
+        try {
+            $client->get("/x?query=one'QUERY-SECRET");
+            self::fail('Expected exception');
+        } catch (NetworkException $e) {
+            self::assertCount(1, $lines);
+            $lines[] = $e->getMessage();
+            $lines[] = $e->getPrevious()?->getMessage();
+            foreach ($lines as $line) {
+                self::assertIsString($line);
+                self::assertStringNotContainsString('SECRET', $line);
+                self::assertStringNotContainsString('PASSWORD', $line);
+                self::assertStringContainsString('https://api.test/x?query=***', $line);
+            }
+        }
+    }
+
     public function testServerExceptionKeepsClassAndResponse(): void
     {
         $client = $this->client([new Response(500, [], 'boom')], config: ['http_errors' => true]);
