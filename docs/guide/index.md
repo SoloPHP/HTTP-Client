@@ -242,9 +242,9 @@ request elsewhere. A host that does not resolve fails with `NetworkException`,
 as it does without the restriction.
 
 Keep a separate client for your own services, which usually live at private
-addresses. The restriction needs the cURL extension, and a request with the
-`stream` option fails, because Guzzle's stream handler cannot pin a
-connection. [Public hosts only](details.md#public-hosts-only) lists the
+addresses. The restriction needs the cURL extension. Leave `stream` off
+because Guzzle's PHP stream handler cannot pin a connection and refuses
+restricted requests. [Public hosts only](details.md#public-hosts-only) lists the
 address ranges and the rules.
 
 Such a URL can also serve far more than you expect, and a few kilobytes of
@@ -265,8 +265,10 @@ try {
 
 A response that announces a larger `Content-Length` is refused as soon as its
 headers arrive. Otherwise the body is counted after decoding as it is written,
-and the sink never receives the bytes past the limit. The refusal is not
-retried. [Response size](details.md#response-size) gives the rules.
+and the sink never receives the bytes past the limit. With `stream => true`,
+catch `ResponseTooLargeException` around both the request and the body reads.
+Guzzle may buffer the download or return a live stream. See
+[Response size](details.md#response-size) for the rules.
 
 ## Log requests
 

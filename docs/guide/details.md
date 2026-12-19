@@ -62,6 +62,7 @@ Each copy of the client builds its Guzzle client when it sends its first request
 | Your middleware | the names given to `withMiddleware()` | In the order added |
 | Retries | `solo_retry` | Present after `retry()` |
 | Logging | `solo_log` | Present after `withLogging()` |
+| Streaming fallback | `solo_buffer_attempt` | Gives each attempt its own temporary sink when streaming is requested and only the final response should reach the destination |
 | Response size | `solo_max_response_size` | Present after `withMaxResponseSize()`: refuses a response by its `Content-Length` and counts the body as it reaches the sink |
 | Public hosts | `solo_public_hosts` | Present after `withPublicHostsOnly()`: checks the host of each attempt and pins its connection |
 | Handler | | Guzzle's default handler, or the `handler` option |
@@ -141,7 +142,7 @@ PHP's `FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE` is not used: it let
 
 - The default resolver asks DNS directly and does not read the hosts file: a name defined only there does not resolve. The lookup blocks, and its timeouts are the system resolver's, not the `timeout` option. An asynchronous request resolves its host when it starts.
 - A resolver you pass receives a host name and returns its IP addresses as strings, or an empty array when the host does not resolve. Anything else throws `UnexpectedValueException`.
-- Pinning needs cURL: `withPublicHostsOnly()` throws `LogicException` without the cURL extension, and Guzzle's stream handler, which serves requests with the `stream` option, refuses restricted requests.
+- Pinning needs cURL. `withPublicHostsOnly()` throws `LogicException` without the cURL extension. Guzzle's PHP stream handler refuses restricted requests.
 - An IPv6 literal that is not a plain address, such as an IPvFuture literal, cannot be checked and fails as a host that does not resolve.
 
 ## Response size
@@ -149,8 +150,10 @@ PHP's `FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE` is not used: it let
 After `withMaxResponseSize()`, each attempt of each redirect hop counts its own response:
 
 1. A `Content-Length` larger than the limit refuses the response as soon as its headers arrive, before the body is read. It is ignored for a HEAD request and for 1xx, 204 and 304 responses, which carry no body. A `Content-Length` of any number of digits is compared exactly.
-2. The body is counted as the handler writes it to the `sink` option, after decoding: with `decode_content`, Guzzle's default, a gzip body counts as the bytes it expands to, not the bytes received. A write that would go past the limit refuses the response, and the sink never receives it, so a file sink holds at most the limit.
-3. With the `stream` option the body is not written to a sink. It is counted as you read it, by the position reached, so a body read again after a seek is not counted twice; the read that goes past the limit throws, and asks the body for no more than one byte past it.
+2. The client checks each write before passing it to the sink. With Guzzle's default `decode_content`, the limit applies to the expanded bytes of a gzip response. A write that would cross the limit fails before any of its bytes reach the sink. A partial write counts only the bytes the destination accepted.
+3. With `stream => true`, Guzzle normally uses its PHP stream handler. It ignores the sink and returns a live body. The client counts reads by the position reached, so you can seek back and read the same bytes again. A read asks for at most one byte past the limit and throws if it crosses the limit.
+
+Streaming depends on the transport. When `allow_url_fopen` is disabled or the client uses a cURL handler directly, cURL buffers the download even with `stream => true`. The write limit still applies to files, caller-owned streams and Guzzle's temporary buffer. An oversized download fails before the request returns or the promise resolves.
 
 The sink option keeps its meaning: a path is opened as Guzzle opens it, a resource stays yours to close, a stream receives the body. Without one, the body goes to a `php://temp` stream as it does in Guzzle. Once the transfer completes, the sink no longer holds a reference to the uploaded request body. A refused response throws `ResponseTooLargeException`, is not retried and, after `withLogging()`, is logged as a failure.
 
@@ -162,7 +165,7 @@ With `withMaxResponseSize()`, the client also counts writes to `php://output`, `
 
 A PHP resource, PSR-7 stream or `php://output` cannot always be truncated or rewound. When redirects are enabled (the default) or the client uses `retry()`, each attempt gets its own temporary response body. With `withMiddleware()` or a custom `HandlerStack`, the client takes the same precaution because the stack can repeat a request. Guzzle normally uses `php://temp`, which spills to disk for large responses. The client copies the final body in chunks to your stream at its current position, then rewinds it if possible. Use an empty destination for a standalone download. The client leaves PHP resources open.
 
-A final HTTP error also reaches the sink when `http_errors` is enabled. An interrupted transfer that gets retried leaves no partial data in the destination stream. A failure writing the final copy raises `RequestException` and does not repeat the network request. For direct writes to a stream, disable redirects and use a client without retries, custom middleware or a custom handler stack. With `stream => true`, read the response body directly.
+A final HTTP error also reaches the sink when `http_errors` is enabled. An interrupted transfer that gets retried leaves no partial data in the destination stream. A failure writing the final copy raises `RequestException` and does not repeat the network request. For direct writes to a stream, disable redirects and use a client without retries, custom middleware or a custom handler stack. To download to a sink on either transport, leave `stream` off.
 
 ## Retries
 
@@ -240,6 +243,6 @@ The test suite checks, among other things:
 - masked query values and user info in log lines, PSR-3 levels, the default `error_log()` writer, path secrets and their URL-encoded forms in logs and exceptions;
 - redacted previous chains on synchronous and asynchronous paths, every Guzzle transfer branch keeping its class, request, code and response, timeouts caught as `TimeoutException`, a URL that does not parse failing as `HttpClientException` with secrets masked, untouched exceptions with nothing to hide, and the Guzzle client from `getClient()`;
 - after `withPublicHostsOnly()`: loopback, private, link-local, carrier-grade NAT, benchmarking, documentation, multicast and reserved IPv4 and IPv6 addresses refused before sending, written as dotted quads, in brackets, IPv4-mapped, as NAT64 or 6to4 addresses, and in numeric spellings such as `2130706433`, `0177.0.0.1` and `127.1`; public addresses and hosts that resolve to them pinned with `CURLOPT_CONNECT_TO`, with the URI and `Host` header unchanged; addresses that are not public skipped; `force_ip_resolve` honored; redirects to private addresses and to names that resolve to them refused, each hop pinned to its own address; DNS rebinding refused between redirect hops and between retries; failed lookups reported as `NetworkException` and retried; refusals neither retried nor logged, rejected on the asynchronous path, PSR-18 request exceptions with registered secrets masked in the message and in trace arguments, for a refusal and for a resolver that answers with something other than addresses; the Guzzle client from `getClient()` restricted as well; a `CURLOPT_CONNECT_TO` of the `curl` option replaced; and the stream handler refusing restricted requests;
-- download sinks across retries, redirects, incomplete transfers and empty final responses, including a non-seekable destination, an HTTP error and a failed write;
+- download sinks across retries, redirects, incomplete transfers and empty final responses, including short writes, a non-seekable destination, an HTTP error and a failed write. The suite also checks the cURL fallback with `allow_url_fopen` disabled on PHP 8.4.
 - after `withMaxResponseSize()`: bodies up to the limit returned; a larger `Content-Length`, one past the integer range, and a body past the limit without one refused; `Content-Length` of HEAD and 304 responses ignored; refusals not retried and rejected on the asynchronous path; a path sink filled with the body and never past the limit, a resource sink left open, an `on_headers` callback of your own still called, and a streamed body counted as it is read, by its position from where it arrives and after a seek, and never asked for more than one byte past the limit;
 - the PSR-18 interface, responses for error statuses, network and request exceptions, asynchronous errors and responses wrapped like synchronous ones, rejected magic calls, `head()`, `send()` and `getConfig()`.

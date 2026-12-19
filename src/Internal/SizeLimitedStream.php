@@ -37,11 +37,18 @@ final class SizeLimitedStream implements StreamInterface
     #[\Override]
     public function write(string $string): int
     {
-        if (!$this->countReads) {
-            $this->count(strlen($string));
+        if ($this->countReads) {
+            return $this->stream->write($string);
         }
 
-        return $this->stream->write($string);
+        // Check before writing, but charge only the bytes accepted. The caller can retry a short write.
+        if (strlen($string) > $this->limit - $this->bytes) {
+            throw new ResponseTooLargeException($this->request, $this->limit);
+        }
+        $written = $this->stream->write($string);
+        $this->bytes += $written;
+
+        return $written;
     }
 
     #[\Override]

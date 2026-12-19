@@ -37,16 +37,17 @@ final readonly class FinalResponseSink
         ) {
             $sink = $options['sink'] ?? null;
             $canRepeat = $this->mayRetry || !empty($options['allow_redirects']);
-            if ($sink === null || !$canRepeat || !empty($options['stream'])) {
+            if ($sink === null || !$canRepeat) {
                 return $handler($request, $options);
             }
+            $stream = !empty($options['stream']);
 
             // Opening php://output again would append to the same irreversible output stream.
             if (is_string($sink) && strcasecmp($sink, 'php://output') === 0) {
                 $sink = new LazyOpenStream($sink, 'w+');
             } elseif (is_string($sink)) {
                 $onHeaders = $options['on_headers'] ?? null;
-                if ($request->getMethod() !== 'HEAD' && ($onHeaders === null || is_callable($onHeaders))) {
+                if (!$stream && $request->getMethod() !== 'HEAD' && ($onHeaders === null || is_callable($onHeaders))) {
                     $options['on_headers'] = self::fileHeaders($sink, $onHeaders);
                 }
                 return $handler($request, $options);
@@ -57,19 +58,47 @@ final readonly class FinalResponseSink
             $target = BorrowedStream::wrap($sink);
             unset($options['sink']);
 
+            // StreamHandler ignores a sink, even for a seekable empty response. Copy only a body
+            // returned from one of our buffers, without retaining discarded attempts.
+            $buffers = $stream ? new \WeakMap() : null;
+            if ($buffers !== null) {
+                $options[self::class] = $buffers;
+            }
+
             return Create::promiseFor($handler($request, $options))->then(
                 fn(mixed $response): mixed => $response instanceof ResponseInterface
-                    ? $this->copy($request, $response, $target)
+                    ? $this->copy($request, $response, $target, $buffers)
                     : $response,
-                function (#[\SensitiveParameter] mixed $reason) use ($target): PromiseInterface {
+                function (#[\SensitiveParameter] mixed $reason) use ($target, $buffers): PromiseInterface {
                     // With http_errors, the last response can arrive as a rejected promise.
                     if ($reason instanceof BadResponseException) {
-                        $response = $this->copy($reason->getRequest(), $reason->getResponse(), $target);
+                        $response = $this->copy($reason->getRequest(), $reason->getResponse(), $target, $buffers);
                         $reason = $reason->withResponse($response);
                     }
                     return Create::rejectionFor($reason);
                 }
             );
+        };
+    }
+
+    /** Inside redirects and retries, before the size limit wraps the sink. */
+    public static function bufferAttempt(callable $handler): callable
+    {
+        return static function (
+            #[\SensitiveParameter] RequestInterface $request,
+            #[\SensitiveParameter] array $options
+        ) use (
+            $handler
+        ) {
+            $buffers = $options[self::class] ?? null;
+            if ($buffers instanceof \WeakMap) {
+                unset($options[self::class]);
+                $buffer = new LazyOpenStream('php://temp', 'w+');
+                $buffers[$buffer] = true;
+                $options['sink'] = $buffer;
+            }
+
+            return $handler($request, $options);
         };
     }
 
@@ -99,13 +128,18 @@ final readonly class FinalResponseSink
         };
     }
 
+    /** @param \WeakMap<object, mixed>|null $buffers */
     private function copy(
         #[\SensitiveParameter] RequestInterface $request,
         #[\SensitiveParameter] ResponseInterface $response,
-        #[\SensitiveParameter] StreamInterface $target
+        #[\SensitiveParameter] StreamInterface $target,
+        ?\WeakMap $buffers
     ): ResponseInterface {
         try {
             $body = $response->getBody();
+            if ($buffers !== null && !isset($buffers[$body])) {
+                return $response;
+            }
             if ($body->isSeekable()) {
                 $body->rewind();
             }

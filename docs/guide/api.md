@@ -300,7 +300,7 @@ A client restricted with `withPublicHostsOnly()` throws it, or rejects the promi
 public function getLimit(): int
 ```
 
-A client limited with `withMaxResponseSize()` throws it, or rejects the promise with it, when a response announces a larger `Content-Length` or its body goes past the limit. With the `stream` option, reading the body throws it. The refusal is not retried, and each attempt is logged.
+A client limited with `withMaxResponseSize()` throws it, or rejects the promise with it, when a response announces a larger `Content-Length` or its body goes past the limit. With `stream => true`, cURL still checks writes during the transfer. If the handler returns a live stream, the read that crosses the limit throws it. The client never retries a size refusal.
 
 - `getLimit()` is the limit in bytes.
 - `getRequest()` returns the request whose response was refused: the redirect target when a redirect hop was too large.
@@ -333,7 +333,7 @@ The URI and the error message are redacted as described in [Redaction](details.m
 - `getRequest()` returns the request with all its headers, `Authorization` included. Do not serialize it into logs.
 - POST and PATCH are recognized as unsent through Guzzle's `ConnectException`. A custom handler must report connection failures with it for those retries to happen.
 - NTLM requires the cURL extension. Without cURL the client uses Guzzle's Digest middleware for requests to the configured origin. A request's own `auth` option follows Guzzle 8, which supports Basic and Digest.
-- `withPublicHostsOnly()` needs the cURL handler to pin connections. Guzzle's stream handler, which serves requests with the `stream` option, refuses restricted requests with an `HttpClientException`.
+- `withPublicHostsOnly()` needs the cURL handler to pin connections. Guzzle's PHP stream handler refuses restricted requests with an `HttpClientException`.
 - `withPublicHostsOnly()` resolves host names with a blocking DNS lookup, bounded by the system resolver's timeouts rather than the `timeout` option. An asynchronous request resolves its host when it starts.
 - With redirects, retries, custom middleware or a custom `HandlerStack`, a PHP resource, a PSR-7 stream or `php://output` receives only the final response, copied in chunks. A file path receives direct writes. See [Download destinations](details.md#download-destinations).
-- `withMaxResponseSize()` counts the body that the handler writes to the `sink` option, which Guzzle's cURL and stream handlers and its `MockHandler` all do. The client also enforces the limit when copying the final body to a caller-owned stream. A custom handler that bypasses both writes can only be checked by `Content-Length`.
+- `withMaxResponseSize()` checks writes to the handler's sink, copies to the final destination and reads from streamed responses. A custom handler that buffers the body without using the supplied sink can only be checked during the transfer by `Content-Length`.

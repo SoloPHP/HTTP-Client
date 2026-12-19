@@ -241,7 +241,10 @@ final class ResponseSizeTest extends TestCase
      */
     private function streamed(string|StreamInterface $body): HttpResponse
     {
-        return $this->client([new Response(200, [], $body)])
+        // A streaming handler returns the live body without writing to the supplied sink.
+        // Guzzle's MockHandler always copies the entire response into a sink.
+        $handler = static fn() => Create::promiseFor(new Response(200, [], $body));
+        return HttpClient::create('https://api.test', ['handler' => $handler])
             ->withMaxResponseSize(10)
             ->get('/file', ['stream' => true]);
     }

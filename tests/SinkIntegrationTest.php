@@ -6,6 +6,8 @@ namespace Solo\HttpClient\Tests;
 
 use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\ResponseException;
+use GuzzleHttp\Handler\CurlHandler;
+use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Handler\StreamHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
@@ -196,6 +198,93 @@ final class SinkIntegrationTest extends TestCase
         }
     }
 
+    public function testShortWritesCountOnlyTheBytesAcceptedByTheSink(): void
+    {
+        $target = Utils::streamFor();
+        $sink = FnStream::decorate($target, [
+            'write' => static fn(string $chunk): int => $target->write(substr($chunk, 0, 1)),
+        ]);
+
+        $response = $this->serve(['ok'])->withMaxResponseSize(2)->get('/', ['sink' => $sink]);
+
+        self::assertSame('ok', $response->body());
+        self::assertSame('ok', (string) $target);
+    }
+
+    #[RequiresPhpExtension('curl')]
+    #[RequiresPhpExtension('zlib')]
+    public function testCurlLimitsDecodedFileWritesEvenWhenStreamingWasRequested(): void
+    {
+        $path = $this->tempFile('');
+        // Exercise Guzzle's default cURL fallback in the CI run without allow_url_fopen.
+        $handler = ini_get('allow_url_fopen') ? new CurlHandler() : null;
+        $client = $this->serve(['gzip'], $handler)->withMaxResponseSize(5);
+
+        try {
+            $client->get('/', ['stream' => true, 'sink' => $path]);
+            self::fail('The download must stop before the response is returned');
+        } catch (ResponseTooLargeException $e) {
+            self::assertSame(5, $e->getLimit());
+            self::assertLessThanOrEqual(5, filesize($path));
+        }
+    }
+
+    #[RequiresPhpExtension('curl')]
+    public function testCurlLimitsItsOwnBufferBeforeResolvingAStreamingRequest(): void
+    {
+        $handler = ini_get('allow_url_fopen') ? new CurlMultiHandler() : null;
+        $client = $this->serve(['unknown-length'], $handler)->withMaxResponseSize(5);
+        $promise = $client->getAsync('/', ['stream' => true]);
+
+        $this->expectException(ResponseTooLargeException::class);
+        $promise->wait();
+    }
+
+    #[RequiresPhpExtension('curl')]
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCurlCopiesOnlyTheFinalBodyWhenStreamingWasRequested(bool $limited): void
+    {
+        $handler = ini_get('allow_url_fopen') ? new CurlHandler() : null;
+        $client = $this->serve(['retry', 'ok'], $handler)->retry(1, 0);
+        if ($limited) {
+            $client = $client->withMaxResponseSize(11);
+        }
+        $sink = Utils::streamFor();
+        $response = $client->get('/', ['stream' => true, 'sink' => $sink]);
+
+        self::assertSame('ok', (string) $sink);
+        self::assertSame('ok', $response->body());
+    }
+
+    public function testStreamHandlerStillLeavesTheBodyForTheCallerToRead(): void
+    {
+        $client = $this->serve(['unknown-length'], new StreamHandler())->withMaxResponseSize(5);
+        $sink = Utils::streamFor();
+        $body = $client->get('/', ['stream' => true, 'sink' => $sink])->toPsrResponse()->getBody();
+
+        self::assertSame(0, $sink->getSize());
+        self::assertSame('unann', $body->read(5));
+        $this->expectException(ResponseTooLargeException::class);
+        $body->read(1);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testStreamHandlerIgnoresTheSinkEvenForASeekableEmptyBody(bool $limited): void
+    {
+        $client = $this->serve(['no-content'], new StreamHandler());
+        if ($limited) {
+            $client = $client->withMaxResponseSize(5);
+        }
+        $sink = Utils::streamFor('untouched');
+        $response = $client->get('/', ['stream' => true, 'sink' => $sink]);
+
+        self::assertSame(204, $response->status());
+        self::assertSame('', $response->body());
+        self::assertSame('untouched', (string) $sink);
+    }
+
     #[TestWith([false])]
     #[TestWith([true])]
     public function testCustomRetryWithRedirectsDisabledWritesOnlyTheFinalBody(bool $customStack): void
@@ -264,6 +353,10 @@ final class SinkIntegrationTest extends TestCase
     /** @param list<string> $steps */
     private function serve(array $steps, ?callable $handler = null): HttpClient
     {
+        if ($handler instanceof StreamHandler && !ini_get('allow_url_fopen')) {
+            self::markTestSkipped('The PHP HTTP stream wrapper requires allow_url_fopen');
+        }
+
         $this->server = proc_open(
             [PHP_BINARY, __DIR__ . '/fixtures/sink-server.php', ...$steps],
             [1 => ['pipe', 'w'], 2 => STDERR],

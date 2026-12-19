@@ -8,7 +8,6 @@ use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\LazyOpenStream;
-use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamInterface;
@@ -71,23 +70,28 @@ final readonly class ResponseSizeLimit
                 };
             }
 
-            if (($options['stream'] ?? false) === true) {
-                $complete = static fn(mixed $response): mixed => $response instanceof ResponseInterface
-                    ? $response->withBody(new SizeLimitedStream($response->getBody(), $limit, true, $request))
-                    : $response;
-            } else {
-                $sink = self::sink($options['sink'] ?? null, $request);
-                $limited = $this->limitWrites($request, $sink);
-                $options['sink'] = $limited;
-                // After the last write, release the counter and the request body it holds.
-                $complete = static fn(mixed $response): mixed =>
-                    $response instanceof ResponseInterface && $response->getBody() === $limited
-                        ? $response->withBody($sink)
-                        : $response;
-            }
+            // Streaming is a hint. cURL still downloads into the sink, including when Guzzle
+            // falls back to cURL with allow_url_fopen disabled. StreamHandler ignores this sink.
+            $stream = ($options['stream'] ?? false) === true;
+            $sink = self::sink($options['sink'] ?? null, $request);
+            $limited = $this->limitWrites($request, $sink);
+            $options['sink'] = $limited;
 
             return Create::promiseFor($handler($request, $options))->then(
-                $complete,
+                static function (mixed $response) use ($limited, $sink, $stream, $limit, $request): mixed {
+                    if (!$response instanceof ResponseInterface) {
+                        return $response;
+                    }
+                    $body = $response->getBody();
+                    if ($body === $limited) {
+                        // The download is complete. Release the counter and its request body.
+                        return $response->withBody($sink);
+                    }
+
+                    return $stream
+                        ? $response->withBody(new SizeLimitedStream($body, $limit, true, $request))
+                        : $response;
+                },
                 // The handler reports the refusal wrapped in its own exception: the caller gets the refusal itself.
                 static fn(mixed $reason): PromiseInterface => Create::rejectionFor(self::refusal($reason) ?? $reason)
             );
@@ -123,7 +127,7 @@ final readonly class ResponseSizeLimit
         #[\SensitiveParameter] RequestInterface $request
     ): StreamInterface {
         return match (true) {
-            $sink === null => Utils::streamFor(Utils::tryFopen('php://temp', 'w+')),
+            $sink === null => new LazyOpenStream('php://temp', 'w+'),
             // A resource stays the caller's to close, as Guzzle leaves it.
             $sink instanceof StreamInterface, is_resource($sink) => BorrowedStream::wrap($sink),
             is_string($sink) && (

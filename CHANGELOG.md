@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.0.0
+
+The first stable release on Guzzle 8 requires PHP 8.3+, Guzzle 8.8.1+,
+`guzzlehttp/psr7` 3.6.2+ and `guzzlehttp/promises` 3.2+. See [Upgrading from 4.x](#upgrading-from-4x)
+for changes to request options, exceptions and retries.
+
+### Highlights
+
+- Use `withPublicHostsOnly()` to restrict requests, redirects and retries to public IP addresses.
+  This option requires cURL.
+- Use `withMaxResponseSize()` to cap decoded downloads. Catch `ResponseTooLargeException` for
+  oversized responses and `TimeoutException` for timeouts before or after the response headers.
+- Client credentials stay bound to the base origin. Pass `auth => null` to omit them for one request.
+  Sensitive parameters are hidden in stack traces.
+
+### Fixed since RC6
+
+- Enforce the size limit during writes when `stream => true` falls back to a buffered cURL transfer,
+  including when `allow_url_fopen` is disabled. This also protects temporary buffers and file downloads
+  without a `Content-Length`.
+- Deliver only the final buffered response to a caller-owned stream after redirects or retries,
+  even when streaming was requested.
+- Count only bytes accepted by the destination after a partial write. Completing a short write
+  no longer causes a false `ResponseTooLargeException`.
+
 ## 5.0.0-RC6
 
 ### Security

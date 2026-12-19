@@ -524,6 +524,8 @@ class HttpClient implements ClientInterface
             $stack->push(Middleware::log($this->logger, new RedactingFormatter($this->redactor)), 'solo_log');
         }
 
+        $stack->push(FinalResponseSink::bufferAttempt(...), 'solo_buffer_attempt');
+
         if ($this->responseSizeLimit !== null) {
             // Inside retries, so every attempt counts from zero, and a refusal reaches them as it is.
             $stack->push($this->responseSizeLimit, 'solo_max_response_size');
