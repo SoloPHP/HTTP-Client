@@ -6,6 +6,7 @@ namespace Solo\HttpClient;
 
 use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\StreamInterface;
+use Solo\HttpClient\Internal\BorrowedStream;
 
 /**
  * A file part for multipart requests.
@@ -13,15 +14,15 @@ use Psr\Http\Message\StreamInterface;
  * Files are attached only through this class, never inferred from request data,
  * so user input like `avatar[path]=/etc/passwd` is always sent as plain text.
  */
-final class File
+final readonly class File
 {
     /**
      * @param string|StreamInterface|resource $source Real path of a local file, or an opened stream
      */
     private function __construct(
-        private readonly mixed $source,
-        private readonly string $filename,
-        private readonly ?string $mimeType
+        private mixed $source,
+        private string $filename,
+        private ?string $mimeType
     ) {
         if ($filename === '') {
             throw new \InvalidArgumentException('File name must not be empty');
@@ -62,7 +63,7 @@ final class File
      */
     public static function fromStream($stream, string $filename, ?string $mimeType = null): self
     {
-        if (!$stream instanceof StreamInterface && !is_resource($stream)) {
+        if (!$stream instanceof StreamInterface && (!is_resource($stream) || get_resource_type($stream) !== 'stream')) {
             throw new \InvalidArgumentException('Stream must be a resource or ' . StreamInterface::class);
         }
 
@@ -84,13 +85,15 @@ final class File
      */
     public function openStream(): StreamInterface
     {
-        return Utils::streamFor(is_string($this->source) ? Utils::tryFopen($this->source, 'rb') : $this->source);
+        return is_string($this->source)
+            ? Utils::streamFor(Utils::tryFopen($this->source, 'rb'))
+            : BorrowedStream::wrap($this->source);
     }
 
     private static function assertMimeType(string $mimeType): void
     {
         $token = "[A-Za-z0-9!#$&^_.+\\-]+";
-        $pattern = "~^{$token}/{$token}(?:\\s*;\\s*{$token}=(?:{$token}|\"[^\"\\\\\\x00-\\x1F\\x7F]*\"))*$~D";
+        $pattern = "~^{$token}/{$token}(?:[ \\t]*;[ \\t]*{$token}=(?:{$token}|\"[^\"\\\\\\x00-\\x1F\\x7F]*\"))*$~D";
 
         if (preg_match($pattern, $mimeType) !== 1) {
             throw new \InvalidArgumentException('Invalid MIME type');

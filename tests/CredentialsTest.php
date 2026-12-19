@@ -76,6 +76,35 @@ final class CredentialsTest extends TestCase
         self::assertSame('Basic ' . base64_encode('user:pass'), $this->sentRequest(3)->getHeaderLine('Authorization'));
     }
 
+    public function testForeignDigestChallengeDoesNotReceiveClientCredentials(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([$challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+
+        self::assertSame(401, $client->get('https://other.test/')->status());
+        self::assertCount(1, $this->sent);
+        self::assertFalse($this->sentRequest()->hasHeader('Authorization'));
+    }
+
+    public function testTokenReplacesDigestOnlyOnTheConfiguredCopy(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([self::ok(), $challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+
+        $client->withToken('new')->get('/');
+        self::assertSame('Bearer new', $this->sentRequest()->getHeaderLine('Authorization'));
+        self::assertArrayNotHasKey('curl', $this->sent[0]['options']);
+
+        $response = $client->get('/');
+        if (\defined('CURLOPT_HTTPAUTH')) {
+            // MockHandler records the cURL options without performing a handshake.
+            self::assertSame('user:pass', $this->sent[1]['options']['curl'][\CURLOPT_USERPWD]);
+        } else {
+            self::assertSame(200, $response->status());
+            self::assertStringStartsWith('Digest ', $this->sentRequest(2)->getHeaderLine('Authorization'));
+        }
+    }
+
     public function testAuthorizationViaWithHeadersIsBoundToOrigin(): void
     {
         $this->client([self::ok()])->withHeaders(['AUTHORIZATION' => 'Bearer X'])->get('https://evil.test/');
@@ -230,12 +259,115 @@ final class CredentialsTest extends TestCase
         self::assertCount(0, $this->sent);
     }
 
-    public function testPerRequestHeadersAcceptWhatGuzzleAccepts(): void
+    public function testPerRequestHeaderValuesAreStringsAsInGuzzle(): void
     {
-        $this->client([self::ok()])->get('/', ['headers' => ['X-Count' => 5, 'X-List' => [1, 'a'], 'X-Empty' => null]]);
+        $client = $this->client([self::ok()]);
+        $client->get('/', ['headers' => ['X-List' => ['a', 'b'], 'X-Empty' => '']]);
 
-        self::assertSame('5', $this->sentRequest()->getHeaderLine('X-Count'));
-        self::assertSame('1, a', $this->sentRequest()->getHeaderLine('X-List'));
+        self::assertSame('a, b', $this->sentRequest()->getHeaderLine('X-List'));
         self::assertTrue($this->sentRequest()->hasHeader('X-Empty'));
+
+        foreach ([5, null, [], ['a', 1]] as $value) {
+            try {
+                $client->get('/', ['headers' => ['X-Value' => $value]]);
+                self::fail('Expected exception for ' . json_encode($value));
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringContainsString('X-Value', $e->getMessage());
+            }
+        }
+        self::assertCount(1, $this->sent);
+    }
+
+    /**
+     * With zend.exception_ignore_args off, as in development, PHP records call arguments in stack traces.
+     */
+    public function testRejectedSecretsStayOutOfStackTraces(): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        $client = $this->client([self::ok()]);
+        $calls = [
+            static fn() => $client->withToken("TOKEN-VALUE\n"),
+            static fn() => $client->withBasicAuth('user', "TOKEN-VALUE\x00"),
+            static fn() => $client->get('/?key=TOKEN-VALUE', ['headers' => ['X-Token' => "TOKEN-VALUE\r"]]),
+            static fn() => new HttpClient('https://api.test', ['headers' => ['X-Api-Key' => "TOKEN-VALUE\n"]]),
+        ];
+
+        try {
+            foreach ($calls as $call) {
+                try {
+                    $call();
+                    self::fail('Expected exception');
+                } catch (\InvalidArgumentException $e) {
+                    self::assertStringNotContainsString('TOKEN-VALUE', $e->getMessage());
+                    self::assertStringNotContainsString('TOKEN-VALUE', self::traceArguments($e));
+                }
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', (string) $previous);
+        }
+    }
+
+    public function testNullAuthSuppressesOnlyTheCurrentRequestsClientToken(): void
+    {
+        $client = $this->client([self::ok(), self::ok(), self::ok(), self::ok()])->withToken('CLIENT');
+
+        $client->get('/anonymous', ['auth' => null]);
+        $client->sendAsync(new Request('GET', '/anonymous'), ['auth' => null])->wait();
+        $client->getClient()->request('GET', '/anonymous', ['auth' => null]);
+        $client->get('/private');
+
+        foreach ([0, 1, 2] as $index) {
+            self::assertFalse($this->sentRequest($index)->hasHeader('Authorization'));
+        }
+        self::assertSame('Bearer CLIENT', $this->sentRequest(3)->getHeaderLine('Authorization'));
+        self::assertArrayNotHasKey('auth', $this->sent[3]['options']);
+        self::assertNull($client->getConfig('auth'));
+        self::assertArrayNotHasKey('auth', $client->getConfig());
+    }
+
+    public function testDisablingBasicAuthKeepsExplicitHeaders(): void
+    {
+        $client = $this->client([self::ok(), self::ok(), self::ok()], config: ['auth' => ['user', 'pass']]);
+        $client->get('/', ['auth' => null]);
+        $client->get('/', ['auth' => false]);
+        $client->get('/', ['auth' => null, 'headers' => ['Authorization' => 'Bearer EXPLICIT']]);
+
+        self::assertFalse($this->sentRequest(0)->hasHeader('Authorization'));
+        self::assertFalse($this->sentRequest(1)->hasHeader('Authorization'));
+        self::assertSame('Bearer EXPLICIT', $this->sentRequest(2)->getHeaderLine('Authorization'));
+    }
+
+    public function testNullAuthDisablesDigestEvenWhenChallenged(): void
+    {
+        $challenge = new Response(401, ['WWW-Authenticate' => 'Digest realm="example", nonce="sample", qop="auth"']);
+        $client = $this->client([$challenge, self::ok()], config: ['auth' => ['user', 'pass', 'digest']]);
+        self::assertSame(401, $client->get('/', ['auth' => null])->status());
+        self::assertCount(1, $this->sent);
+        self::assertArrayNotHasKey('curl', $this->sent[0]['options']);
+    }
+
+    public function testPerRequestAuthOptionTakesPrecedence(): void
+    {
+        $this->client([self::ok()])->withToken('CLIENT-TOKEN')->get('/', ['auth' => ['user', 'pass']]);
+
+        self::assertSame('Basic ' . base64_encode('user:pass'), $this->sentRequest()->getHeaderLine('Authorization'));
+    }
+
+    public function testBasicAuthFollowsRfc7617(): void
+    {
+        $client = new HttpClient('https://api.test');
+        self::assertNotSame($client, $client->withBasicAuth('user', 'pa:ss'));
+
+        foreach ([['us:er', 'pass'], ["user\n", 'pass'], ['user', "SECRET\x00"]] as [$username, $password]) {
+            try {
+                $client->withBasicAuth($username, $password);
+                self::fail('Expected exception for ' . json_encode($username));
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringNotContainsString('SECRET', $e->getMessage());
+            }
+        }
+
+        $this->expectException(\InvalidArgumentException::class);
+        new HttpClient('https://api.test', ['auth' => ['us:er', 'pass']]);
     }
 }

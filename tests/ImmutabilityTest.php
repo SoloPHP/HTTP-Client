@@ -39,6 +39,11 @@ final class ImmutabilityTest extends TestCase
         yield 'withMiddleware' => [static fn(HttpClient $c) => $c->withMiddleware(Middleware::mapRequest(
             static fn($r) => $r
         ))];
+        yield 'withMaxResponseSize' => [static fn(HttpClient $c) => $c->withMaxResponseSize(100)];
+        yield 'withRedaction' => [static fn(HttpClient $c) => $c->withRedaction('secret')];
+        if (\defined('CURLOPT_CONNECT_TO')) {
+            yield 'withPublicHostsOnly' => [static fn(HttpClient $c) => $c->withPublicHostsOnly()];
+        }
     }
 
     /**
@@ -75,6 +80,19 @@ final class ImmutabilityTest extends TestCase
             ->get('/');
 
         self::assertSame(['new'], $this->sentRequest()->getHeader('X-Custom'));
+    }
+
+    public function testLastHeaderSpellingAndValuesWinWithinOneCallAndAcrossCopies(): void
+    {
+        $base = $this->client([self::ok(), self::ok()])->withHeaders(['X-Id' => 'original']);
+
+        $base->withHeaders(['x-id' => 'first', 'X-Other' => 'kept', 'X-ID' => ['a', 'b']])->get('/');
+        $base->get('/');
+
+        self::assertSame(['a', 'b'], $this->sentRequest(0)->getHeader('x-id'));
+        self::assertArrayHasKey('X-ID', $this->sentRequest(0)->getHeaders());
+        self::assertSame('kept', $this->sentRequest(0)->getHeaderLine('X-Other'));
+        self::assertSame(['original'], $this->sentRequest(1)->getHeader('X-Id'));
     }
 
     public function testClonesBuildTheirGuzzleClientOnFirstUse(): void
